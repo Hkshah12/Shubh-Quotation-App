@@ -177,39 +177,118 @@ body.inv-mode #inventoryView { display: flex; grid-column: 1 / -1; }
 }
 
 /* ---------- Dashboard view ---------- */
+/* Motion here is short, critically damped and interruptible. The easing below
+   is the closest cubic-bezier to a spring that settles without overshoot;
+   anything bouncier would be wrong on surfaces nobody threw. */
 body.dash-mode .catalog, body.dash-mode .quote, body.dash-mode .mobile-cart-bar,
 body.dash-mode #inventoryView, body.dash-mode #paymentsView { display: none !important; }
 body.dash-mode #dashboardView { display: flex; grid-column: 1 / -1; }
 body.inv-mode #dashboardView, body.pay-mode #dashboardView { display: none !important; }
 
-.dash-body { padding: 14px 16px 24px; display: flex; flex-direction: column; gap: 14px; }
-.dash-kpis { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
-.dash-kpi { border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); padding: 13px 15px; }
-.dash-kpi .dk-label { font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--sub); font-weight: 700; }
-.dash-kpi .dk-value { font-family: var(--serif); font-weight: 800; font-size: 25px; color: var(--primary); margin: 3px 0 1px; }
-.dash-kpi .dk-sub { font-size: 11.5px; color: var(--sub); }
+.dash-body { padding: 14px 16px 26px; display: flex; flex-direction: column; gap: 14px; }
+
+/* --- numbers ------------------------------------------------------------
+   Tabular figures so a column of money does not jitter as it updates, and
+   negative tracking on the large values: letters and digits read too far
+   apart as they grow. */
+.dash-kpis { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(192px, 1fr)); }
+.dash-kpi {
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: linear-gradient(180deg, #fff 0%, var(--card) 100%);
+  padding: 14px 16px; box-shadow: 0 1px 2px rgba(26,20,16,.04);
+  transition: transform .22s cubic-bezier(.32,.72,0,1), box-shadow .22s cubic-bezier(.32,.72,0,1);
+}
+.dash-kpi:hover { transform: translateY(-2px); box-shadow: 0 6px 18px rgba(26,20,16,.09); }
+.dash-kpi .dk-label { font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em;
+  color: var(--sub); font-weight: 700; }
+.dash-kpi .dk-value { font-family: var(--serif); font-weight: 800; font-size: 27px;
+  line-height: 1.1; letter-spacing: -.02em; color: var(--primary); margin: 4px 0 2px;
+  font-variant-numeric: tabular-nums; }
+.dash-kpi .dk-sub { font-size: 11.5px; color: var(--sub); line-height: 1.45; }
 .dash-kpi.neg .dk-value { color: #b3261e; }
 
 .dash-warn { background: #fff3e0; border: 1px solid #f0d9a8; color: #7a4e00;
-  border-radius: var(--radius); padding: 9px 13px; font-size: 12.5px; }
+  border-radius: var(--radius); padding: 9px 13px; font-size: 12.5px; line-height: 1.5; }
 
-.dash-panel { border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); padding: 13px 15px; }
-.dash-panel h3 { margin: 0 0 9px; font-size: 13px; text-transform: uppercase;
-  letter-spacing: .05em; color: var(--sub); font-weight: 800; }
-.dash-svg { width: 100%; height: auto; display: block; }
-.dash-cols { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+.dash-panel { border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--card); padding: 13px 15px; box-shadow: 0 1px 2px rgba(26,20,16,.03); }
+.dash-panel-head { display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.dash-panel h3 { margin: 0; font-size: 12.5px; text-transform: uppercase;
+  letter-spacing: .06em; color: var(--sub); font-weight: 800;
+  display: flex; align-items: center; gap: 8px; }
+.dash-panel h3 b { color: var(--fg); text-transform: none; letter-spacing: 0; }
+.dash-panel-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.dash-sub { font-size: 11.5px; color: var(--sub); }
+
+/* --- chart --------------------------------------------------------------- */
+.chart-wrap { position: relative; }
+.dash-svg { width: 100%; height: 210px; display: block; overflow: visible; }
+.bar-fill { fill: var(--primary); opacity: .82;
+  transition: opacity .16s ease, fill .16s ease;
+  transform-origin: center bottom; animation: barIn .42s cubic-bezier(.32,.72,0,1) backwards;
+  animation-delay: var(--d, 0ms); }
+@keyframes barIn { from { transform: scaleY(.04); opacity: 0; } to { transform: scaleY(1); opacity: .82; } }
+.bar-label { font-size: 10px; fill: var(--sub); }
+.bar-hit { fill: transparent; }
+.chart-wrap[data-drill] .bar-hit { cursor: pointer; }
+.bar.on .bar-fill { opacity: 1; }
+.bar.on .bar-label { fill: var(--fg); font-weight: 700; }
+
+/* The readout is a floating material: it sits above the chart, blurs what is
+   behind it, and carries a bright top edge like light catching an surface. */
+.chart-tip {
+  position: absolute; top: 2px; left: 0; pointer-events: none; z-index: 3;
+  background: rgba(255,255,255,.82); backdrop-filter: blur(14px) saturate(180%);
+  -webkit-backdrop-filter: blur(14px) saturate(180%);
+  border: 1px solid rgba(255,255,255,.65); border-top-color: rgba(255,255,255,.9);
+  border-radius: 10px; padding: 7px 12px; box-shadow: 0 8px 26px rgba(26,20,16,.16);
+  text-align: center; white-space: nowrap;
+}
+.chart-tip b { display: block; font-family: var(--serif); font-size: 16px; font-weight: 800;
+  color: var(--primary); letter-spacing: -.015em; font-variant-numeric: tabular-nums; }
+.chart-tip span { font-size: 10.5px; color: var(--sub); letter-spacing: .02em; }
+.chart-tip[hidden] { display: none; }
+
+.dash-back { background: var(--muted); border: 1px solid var(--border); border-radius: 7px;
+  width: 24px; height: 24px; font-size: 16px; line-height: 1; color: var(--primary);
+  font-weight: 800; display: grid; place-items: center;
+  transition: background .15s ease, transform .15s cubic-bezier(.32,.72,0,1); }
+.dash-back:hover { background: var(--border); }
+.dash-back:active { transform: scale(.92); }
+
+/* --- tables -------------------------------------------------------------- */
+.dash-cols { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); }
 .dash-table { width: 100%; border-collapse: collapse; font-size: 12.5px; table-layout: fixed; }
-.dash-table td { padding: 5px 4px; border-bottom: 1px solid var(--border); overflow: hidden;
+.dash-table td { padding: 6px 4px; border-bottom: 1px solid var(--border); overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; }
 .dash-table tr:last-child td { border-bottom: none; }
-.dash-table .dash-n { width: 46px; text-align: center; color: var(--sub); }
-.dash-table .dash-r { width: 96px; text-align: right; font-weight: 700; white-space: nowrap; }
+.dash-table tr { transition: background .14s ease; }
+.dash-table tr:hover td { background: var(--muted); }
+.dash-table .dash-n { width: 46px; text-align: center; color: var(--sub); font-variant-numeric: tabular-nums; }
+.dash-table .dash-r { width: 100px; text-align: right; font-weight: 700;
+  white-space: nowrap; font-variant-numeric: tabular-nums; }
+.dash-more { background: none; border: none; color: var(--primary); font-size: 12px;
+  font-weight: 700; padding: 8px 0 0; text-decoration: underline; }
+.dash-more:hover { color: var(--primary-600); }
 .dash-none { color: var(--sub); font-size: 12.5px; margin: 4px 0; }
-.dash-foot { color: var(--sub); font-size: 11.5px; margin: 0; }
+.dash-foot { color: var(--sub); font-size: 11.5px; margin: 0; line-height: 1.5; }
 
 @media (max-width: 760px) {
-  .dash-kpi .dk-value { font-size: 21px; }
+  .dash-kpi .dk-value { font-size: 22px; }
   .dash-body { padding: 12px; gap: 12px; }
+  .dash-svg { height: 180px; }
+}
+
+/* Reduced motion keeps the feedback and drops the travel: the readout still
+   tracks the pointer, the bars simply do not grow in. */
+@media (prefers-reduced-motion: reduce) {
+  .bar-fill { animation: none; }
+  .dash-kpi:hover { transform: none; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .chart-tip { background: #fff; backdrop-filter: none; -webkit-backdrop-filter: none;
+    border-color: var(--border); }
 }
 
 /* ---------- Payments view ---------- */

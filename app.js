@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v36'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v37'; // bump on every deploy so you can confirm you're on the latest
 
 const State = {
   catalog: [],
@@ -331,6 +331,10 @@ function bindUI() {
   $('btnDashboard').addEventListener('click', openDashboard);
   $('btnDashClose').addEventListener('click', closeDashboard);
   $('dashRange').addEventListener('click', onDashRangeClick);
+  // Delegated on the body, which survives every re-render of the chart.
+  $('dashboardBody').addEventListener('pointermove', onDashChartMove);
+  $('dashboardBody').addEventListener('pointerleave', onDashChartLeave, true);
+  $('dashboardBody').addEventListener('pointerdown', onDashChartDown);
   // Payments
   $('btnPayments').addEventListener('click', openPayments);
   $('btnPayClose').addEventListener('click', closePayments);
@@ -1006,7 +1010,12 @@ function onInventoryChange(e) {
 
    In particular, margin is measured against the revenue whose cost we actually
    know (costedNet), never against all revenue: a line with no cost entered is
-   left out of profit entirely rather than counted as free stock. */
+   left out of profit entirely rather than counted as free stock.
+
+   Interaction follows the fluid-interface rules: the chart responds on
+   pointer-down and tracks continuously on move rather than waiting for a
+   click, a month opens into its days along the same path it closes on, and
+   every transition is short, interruptible and skipped under reduced motion. */
 
 const DASH_RANGES = [
   { key: '7',   label: '7 days' },
@@ -1016,6 +1025,9 @@ const DASH_RANGES = [
   { key: 'all', label: 'All time' },
 ];
 
+const CHART_W = 760, CHART_H = 210;
+const CLIENTS_COLLAPSED = 6;
+
 function openDashboard() {
   State.dashRange = State.dashRange || '90';
   document.body.classList.add('dash-mode');
@@ -1024,6 +1036,7 @@ function openDashboard() {
 
 function closeDashboard() {
   document.body.classList.remove('dash-mode');
+  State.dashMonth = null;
   renderCatalog();
 }
 
@@ -1031,16 +1044,27 @@ function dashCutoff(key) {
   if (key === 'all') return '0000-01-01';
   const d = new Date();
   d.setDate(d.getDate() - Number(key));
-  // Local date parts, not toISOString(): that converts to UTC, and at 00:30 in
-  // IST it reports yesterday, quietly shifting the window by a day.
+  // Local date parts, not toISOString(): that converts to UTC, and at half
+  // past midnight in IST it reports yesterday, shifting the window by a day.
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')
        + '-' + String(d.getDate()).padStart(2, '0');
 }
 
-function computeDashboard(range) {
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+                     'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function monthLabel(ym) {
+  const [y, m] = String(ym).split('-');
+  return (MONTH_NAMES[Number(m) - 1] || ym) + ' ' + String(y).slice(2);
+}
+
+function dashSales(range) {
   const cutoff = dashCutoff(range);
-  const sales = CDATA.listPurchases()
+  return CDATA.listPurchases()
     .filter(p => p.status !== 'cancelled' && (p.date_iso || '') >= cutoff);
+}
+
+function computeDashboard(range) {
+  const sales = dashSales(range);
 
   let netRevenue = 0, costedNet = 0, cogs = 0, gst = 0, uncostedLines = 0;
   const byClient = {}, bySku = {}, byMonth = {};
@@ -1056,13 +1080,13 @@ function computeDashboard(range) {
       } else {
         uncostedLines++;
       }
-      const sku = l.sku || '—';
+      const sku = l.sku || '-';
       const s = bySku[sku] || (bySku[sku] = { sku, name: l.name || sku, qty: 0, revenue: 0 });
       s.qty += qty; s.revenue += net;
     });
     gst += Number(p.gst_total) || 0;
 
-    const client = ((p.customer && p.customer.name) || '—').trim() || '—';
+    const client = ((p.customer && p.customer.name) || '-').trim() || '-';
     const c = byClient[client] || (byClient[client] = { client, revenue: 0, orders: 0 });
     c.revenue += Number(p.net_total) || 0;
     c.orders++;
@@ -1094,41 +1118,129 @@ function computeDashboard(range) {
     cogs, costedNet, grossProfit, marginPct, coveragePct, uncostedLines,
     outstanding, overdueAmt, overdueCount: overdue.length,
     stockValue, stockUnits,
-    topClients: Object.values(byClient).sort((x, y) => y.revenue - x.revenue).slice(0, 8),
+    clients: Object.values(byClient).sort((x, y) => y.revenue - x.revenue),
     topSkus: Object.values(bySku).sort((x, y) => y.revenue - x.revenue).slice(0, 8),
-    months: Object.keys(byMonth).sort().map(m => ({ month: m, revenue: byMonth[m] })),
+    months: Object.keys(byMonth).sort().map(m => ({
+      key: m, label: monthLabel(m), value: byMonth[m],
+    })),
   };
 }
 
-/* A plain inline SVG bar chart. No chart library: nothing to load from a CDN,
-   so it works offline and needs no change to the content security policy. */
-function dashChart(months) {
-  if (!months.length) return '<p class="dash-none">No sales in this period.</p>';
-  const W = 720, H = 190, padL = 8, padB = 26, padT = 12;
-  const max = Math.max(...months.map(m => m.revenue), 1);
-  const n = months.length;
-  const slot = (W - padL * 2) / n;
-  const bw = Math.max(6, Math.min(46, slot * 0.62));
+/* Every day of the chosen month, including the ones with no sales: gaps in a
+   calendar are information, and a chart that silently skips them misreads as a
+   quiet month rather than an empty Sunday. */
+function computeDaily(ym) {
+  const sales = CDATA.listPurchases()
+    .filter(p => p.status !== 'cancelled' && (p.date_iso || '').slice(0, 7) === ym);
+  const byDay = {};
+  sales.forEach(p => {
+    byDay[p.date_iso] = (byDay[p.date_iso] || 0) + (Number(p.net_total) || 0);
+  });
+  const [y, m] = ym.split('-').map(Number);
+  const days = new Date(y, m, 0).getDate();
+  const out = [];
+  for (let d = 1; d <= days; d++) {
+    const iso = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    out.push({ key: iso, label: String(d), value: byDay[iso] || 0 });
+  }
+  return { points: out, total: out.reduce((n, p) => n + p.value, 0), orders: sales.length };
+}
 
-  const bars = months.map((m, i) => {
-    const h = Math.max(1, (m.revenue / max) * (H - padT - padB));
-    const x = padL + slot * i + (slot - bw) / 2;
-    const y = H - padB - h;
-    const label = m.month.slice(5) + '/' + m.month.slice(2, 4);
-    return `<g>
-      <title>${esc(label)} — ${esc(fmt(m.revenue))}</title>
-      <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}"
-            rx="3" fill="var(--primary)" opacity="${i === n - 1 ? '1' : '.78'}"/>
-      ${slot > 26 ? `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 9}" text-anchor="middle"
-            font-size="10" fill="var(--sub)">${esc(label)}</text>` : ''}
+/* A bar chart as inline SVG. No chart library: nothing to fetch from a CDN, so
+   it works offline in the desktop build and needs no change to the content
+   security policy.
+
+   Each bar sits under a full-height transparent hit rect, and the rects tile
+   the whole plot, so the pointer is never between two targets and the readout
+   never flickers as it crosses a gap. */
+function dashChart(points, opts) {
+  const o = opts || {};
+  if (!points.length) return '<p class="dash-none">No sales in this period.</p>';
+  const padX = 10, padB = 24, padT = 10;
+  const max = Math.max(...points.map(p => p.value), 1);
+  const n = points.length;
+  const slot = (CHART_W - padX * 2) / n;
+  const bw = Math.max(3, Math.min(44, slot * 0.6));
+  const plotH = CHART_H - padT - padB;
+
+  // Only label what will not collide; the readout carries the rest.
+  const every = Math.ceil(n / Math.max(1, Math.floor((CHART_W - padX * 2) / 44)));
+
+  const body = points.map((p, i) => {
+    const h = p.value > 0 ? Math.max(2, (p.value / max) * plotH) : 0;
+    const x = padX + slot * i + (slot - bw) / 2;
+    const y = CHART_H - padB - h;
+    const showLabel = i % every === 0 || n <= 14;
+    return `<g class="bar" data-i="${i}">
+      ${h ? `<rect class="bar-fill" x="${x.toFixed(1)}" y="${y.toFixed(1)}"
+            width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3"
+            style="--d:${(i * 14)}ms"/>` : ''}
+      ${showLabel ? `<text class="bar-label" x="${(x + bw / 2).toFixed(1)}" y="${CHART_H - 8}"
+            text-anchor="middle">${esc(p.label)}</text>` : ''}
+      <rect class="bar-hit" x="${(padX + slot * i).toFixed(1)}" y="${padT}"
+            width="${slot.toFixed(1)}" height="${(plotH + padB - padT).toFixed(1)}"
+            data-i="${i}"/>
     </g>`;
   }).join('');
 
-  return `<svg viewBox="0 0 ${W} ${H}" class="dash-svg" role="img"
-     aria-label="Net revenue by month">
-    <line x1="${padL}" y1="${H - padB}" x2="${W - padL}" y2="${H - padB}" stroke="var(--border)"/>
-    ${bars}
-  </svg>`;
+  return `<div class="chart-wrap" ${o.drill ? 'data-drill="1"' : ''}>
+    <svg viewBox="0 0 ${CHART_W} ${CHART_H}" class="dash-svg" role="img"
+         aria-label="${esc(o.aria || 'Net revenue')}" preserveAspectRatio="none">
+      <line x1="${padX}" y1="${CHART_H - padB}" x2="${CHART_W - padX}" y2="${CHART_H - padB}"
+            stroke="var(--border)" vector-effect="non-scaling-stroke"/>
+      ${body}
+    </svg>
+    <div class="chart-tip" hidden><b></b><span></span></div>
+  </div>`;
+}
+
+/* Continuous tracking: the readout follows the pointer on every move, rather
+   than waiting for a click and reporting only a final state. */
+function onDashChartMove(e) {
+  const wrap = e.target.closest('.chart-wrap');
+  if (!wrap) return;
+  const hit = e.target.closest('[data-i]');
+  const tip = wrap.querySelector('.chart-tip');
+  if (!hit) { hideChartTip(wrap); return; }
+
+  const i = Number(hit.dataset.i);
+  const pts = State.dashPoints || [];
+  const p = pts[i];
+  if (!p) return;
+
+  wrap.querySelectorAll('.bar').forEach(b => b.classList.toggle('on', Number(b.dataset.i) === i));
+  tip.querySelector('b').textContent = fmt(p.value);
+  tip.querySelector('span').textContent = p.full || p.label;
+  tip.hidden = false;
+
+  // Position against the wrapper, clamped so the readout never leaves the card.
+  const r = wrap.getBoundingClientRect();
+  const tw = tip.offsetWidth || 120;
+  let x = e.clientX - r.left;
+  x = Math.max(tw / 2 + 4, Math.min(r.width - tw / 2 - 4, x));
+  tip.style.transform = `translate(${(x - tw / 2).toFixed(1)}px, 0)`;
+}
+
+function hideChartTip(wrap) {
+  const tip = wrap.querySelector('.chart-tip');
+  if (tip) tip.hidden = true;
+  wrap.querySelectorAll('.bar.on').forEach(b => b.classList.remove('on'));
+}
+
+function onDashChartLeave(e) {
+  const wrap = e.target.closest('.chart-wrap');
+  if (wrap) hideChartTip(wrap);
+}
+
+function onDashChartDown(e) {
+  const wrap = e.target.closest('.chart-wrap[data-drill]');
+  if (!wrap) return;
+  const hit = e.target.closest('[data-i]');
+  if (!hit) return;
+  const p = (State.dashPoints || [])[Number(hit.dataset.i)];
+  if (!p) return;
+  State.dashMonth = p.key;          // commit on press, not on release
+  renderDashboard();
 }
 
 function renderDashboard() {
@@ -1143,6 +1255,7 @@ function renderDashboard() {
   }
 
   const d = computeDashboard(State.dashRange);
+  State.dashData = d;
 
   const kpi = (label, value, sub, cls) =>
     `<div class="dash-kpi ${cls || ''}">
@@ -1155,6 +1268,27 @@ function renderDashboard() {
     ? 'no cost recorded yet'
     : `margin ${d.marginPct.toFixed(1)}%` +
       (d.uncostedLines ? ` · on ${d.coveragePct.toFixed(0)}% of revenue` : '');
+
+  // --- the chart, either months or the days inside one month ---------------
+  let chartTitle, chartHTML, chartSub = '';
+  if (State.dashMonth) {
+    const day = computeDaily(State.dashMonth);
+    State.dashPoints = day.points.map(p => ({
+      ...p, full: CDATA.displayDate(p.key) || p.key,
+    }));
+    chartTitle = `<button class="dash-back" id="dashBack" title="Back to months">‹</button>
+                  Net revenue by day · <b>${esc(monthLabel(State.dashMonth))}</b>`;
+    chartSub = `${fmt(day.total)} across ${day.orders} sale${day.orders === 1 ? '' : 's'}`;
+    chartHTML = dashChart(State.dashPoints, { aria: 'Net revenue by day' });
+  } else {
+    State.dashPoints = d.months;
+    chartTitle = 'Net revenue by month';
+    chartSub = d.months.length ? 'Select a month to see it day by day' : '';
+    chartHTML = dashChart(d.months, { drill: true, aria: 'Net revenue by month' });
+  }
+
+  const shownClients = State.dashAllClients ? d.clients : d.clients.slice(0, CLIENTS_COLLAPSED);
+  const moreClients = d.clients.length - CLIENTS_COLLAPSED;
 
   const rows = (list, cols) => list.length
     ? `<table class="dash-table"><tbody>${list.map(cols).join('')}</tbody></table>`
@@ -1174,20 +1308,29 @@ function renderDashboard() {
         ? '1 sold line has no cost recorded, so it is left out of profit and margin. Its revenue still counts.'
         : d.uncostedLines + ' sold lines have no cost recorded, so they are left out of profit and margin. Their revenue still counts.'}</div>` : ''}
 
-    <div class="dash-panel">
-      <h3>Net revenue by month</h3>
-      ${dashChart(d.months)}
+    <div class="dash-panel chart-panel">
+      <div class="dash-panel-head">
+        <h3>${chartTitle}</h3>
+        <div class="dash-panel-actions">
+          <span class="dash-sub">${esc(chartSub)}</span>
+          <button class="mini-btn" id="btnDashPdf" title="Printable sales report with charts">Export PDF</button>
+        </div>
+      </div>
+      ${chartHTML}
     </div>
 
     <div class="dash-cols">
       <div class="dash-panel">
-        <h3>Top customers</h3>
-        ${rows(d.topClients, c => `<tr><td>${esc(c.client)}</td>
+        <div class="dash-panel-head"><h3>Customers</h3>
+          <span class="dash-sub">${d.clients.length} in this period</span></div>
+        ${rows(shownClients, c => `<tr><td>${esc(c.client)}</td>
           <td class="dash-n">${c.orders}</td>
           <td class="dash-r">${fmt(c.revenue)}</td></tr>`)}
+        ${moreClients > 0 ? `<button class="dash-more" id="dashMoreClients">${
+          State.dashAllClients ? 'Show less' : `Show all ${d.clients.length} customers`}</button>` : ''}
       </div>
       <div class="dash-panel">
-        <h3>Top products</h3>
+        <div class="dash-panel-head"><h3>Top products</h3></div>
         ${rows(d.topSkus, s => `<tr><td title="${esc(s.name)}">${esc(s.name)}</td>
           <td class="dash-n">${s.qty}</td>
           <td class="dash-r">${fmt(s.revenue)}</td></tr>`)}
@@ -1196,14 +1339,137 @@ function renderDashboard() {
 
     <p class="dash-foot">Revenue and profit come from recorded purchases, the same data Shubh Pulse reads.
       Monthly overheads, EBITDA and tax stay in Pulse.</p>`;
+
+  const back = $('dashBack');
+  if (back) back.addEventListener('click', () => { State.dashMonth = null; renderDashboard(); });
+  const more = $('dashMoreClients');
+  if (more) more.addEventListener('click', () => {
+    State.dashAllClients = !State.dashAllClients; renderDashboard();
+  });
+  const pdf = $('btnDashPdf');
+  if (pdf) pdf.addEventListener('click', exportDashboardPDF);
 }
 
 function onDashRangeClick(e) {
   const b = e.target.closest('[data-dashrange]');
   if (!b) return;
   State.dashRange = b.dataset.dashrange;
+  State.dashMonth = null;           // a new window invalidates the month drilled into
   renderDashboard();
 }
+
+/* ---------------- Sales report PDF ----------------
+   Opened as a blob in a new tab like the quotation, so Ctrl+P finishes the
+   job. The charts go in as inline SVG rather than images: they stay crisp at
+   any print resolution and need nothing fetched. */
+function exportDashboardPDF() {
+  const d = State.dashData || computeDashboard(State.dashRange);
+  if (!d.orders) return alert('No sales in this period, so there is no report to export.');
+
+  const s = State.settings;
+  const rangeLabel = (DASH_RANGES.find(r => r.key === State.dashRange) || {}).label || '';
+  const today = CDATA.displayDate(CDATA.isoToday(), 'long');
+
+  const printChart = (points, title) => {
+    if (!points.length) return '';
+    const W = 740, H = 200, padX = 8, padB = 22, padT = 8;
+    const max = Math.max(...points.map(p => p.value), 1);
+    const slot = (W - padX * 2) / points.length;
+    const bw = Math.max(3, Math.min(40, slot * 0.6));
+    const every = Math.ceil(points.length / Math.max(1, Math.floor((W - padX * 2) / 42)));
+    const bars = points.map((p, i) => {
+      const h = p.value > 0 ? Math.max(1.5, (p.value / max) * (H - padT - padB)) : 0;
+      const x = padX + slot * i + (slot - bw) / 2;
+      return `${h ? `<rect x="${x.toFixed(1)}" y="${(H - padB - h).toFixed(1)}"
+          width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="#C00000"/>` : ''}
+        ${(i % every === 0 || points.length <= 14)
+          ? `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 7}" text-anchor="middle"
+               font-size="9" fill="#6b6253">${esc(p.label)}</text>` : ''}`;
+    }).join('');
+    return `<div class="rp-panel"><h3>${esc(title)}</h3>
+      <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto">
+        <line x1="${padX}" y1="${H - padB}" x2="${W - padX}" y2="${H - padB}" stroke="#E7DFCB"/>
+        ${bars}</svg></div>`;
+  };
+
+  const money = (n) => '₹' + Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+  const monthRows = d.months.map(m =>
+    `<tr><td>${esc(m.label)}</td><td class="r">${money(m.value)}</td></tr>`).join('');
+
+  const dayBlock = State.dashMonth ? (() => {
+    const day = computeDaily(State.dashMonth);
+    return printChart(day.points, 'Net revenue by day · ' + monthLabel(State.dashMonth));
+  })() : '';
+
+  const html = `<!doctype html><html><head><meta charset="utf-8"/>
+<title>Sales report — ${esc(s.company || 'Shubh Enterprise')} — ${esc(today)}</title>
+<style>
+  @page { size: A4; margin: 13mm; }
+  *{box-sizing:border-box}
+  body{font-family:'Figtree',Arial,sans-serif;color:#1A1410;margin:0;font-size:11px;}
+  h1{font-family:'EB Garamond',Georgia,serif;color:#C00000;margin:0 0 2px;font-size:22px;letter-spacing:-.01em;}
+  .sub1{color:#6b6253;font-size:11px;margin-bottom:10px;}
+  .head{border-bottom:2px solid #C00000;padding-bottom:8px;margin-bottom:11px;}
+  .kpis{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px;}
+  .kpi{border:1px solid #E7DFCB;border-radius:7px;padding:7px 13px;background:#FFFCF0;min-width:122px;}
+  .kpi b{display:block;font-size:16px;color:#C00000;font-family:'EB Garamond',Georgia,serif;
+    font-variant-numeric:tabular-nums;letter-spacing:-.01em;}
+  .kpi span{font-size:9px;color:#6b6253;text-transform:uppercase;letter-spacing:.05em;}
+  .rp-panel{border:1px solid #E7DFCB;border-radius:7px;padding:10px 12px;margin-bottom:12px;}
+  .rp-panel h3{margin:0 0 7px;font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:#6b6253;}
+  .cols{display:flex;gap:12px;align-items:flex-start;}
+  .cols>*{flex:1;}
+  table{width:100%;border-collapse:collapse;}
+  th{background:#C00000;color:#fff;text-align:left;padding:4px 7px;font-size:9.5px;
+     text-transform:uppercase;letter-spacing:.04em;}
+  td{padding:3.5px 7px;border-bottom:1px solid #EFE8D8;}
+  .r{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;}
+  .n{text-align:center;color:#6b6253;}
+  tfoot td{font-weight:800;border-top:1.5px solid #C00000;}
+  .foot{margin-top:10px;color:#6b6253;font-size:9px;}
+  @media print{.noprint{display:none}.rp-panel,tr{page-break-inside:avoid}}
+</style></head><body>
+  <div class="head">
+    <h1>${esc(s.company || 'Shubh Enterprise')}</h1>
+    <div class="sub1">Sales report · ${esc(rangeLabel)} · ${esc(today)}</div>
+  </div>
+  <div class="kpis">
+    <div class="kpi"><b>${money(d.netRevenue)}</b><span>net revenue</span></div>
+    <div class="kpi"><b>${money(d.grossProfit)}</b><span>gross profit</span></div>
+    <div class="kpi"><b>${d.marginPct === null ? '—' : d.marginPct.toFixed(1) + '%'}</b><span>margin</span></div>
+    <div class="kpi"><b>${money(d.outstanding)}</b><span>outstanding</span></div>
+    <div class="kpi"><b>${d.orders}</b><span>sales</span></div>
+  </div>
+  ${printChart(d.months, 'Net revenue by month')}
+  ${dayBlock}
+  <div class="cols">
+    <div class="rp-panel"><h3>Customers (${d.clients.length})</h3>
+      <table><thead><tr><th>Customer</th><th style="text-align:center">Sales</th>
+        <th style="text-align:right">Revenue</th></tr></thead>
+        <tbody>${d.clients.map(c => `<tr><td>${esc(c.client)}</td>
+          <td class="n">${c.orders}</td><td class="r">${money(c.revenue)}</td></tr>`).join('')}</tbody>
+        <tfoot><tr><td>Total</td><td class="n">${d.orders}</td>
+          <td class="r">${money(d.netRevenue)}</td></tr></tfoot></table></div>
+    <div class="rp-panel"><h3>Top products</h3>
+      <table><thead><tr><th>Product</th><th style="text-align:center">Qty</th>
+        <th style="text-align:right">Revenue</th></tr></thead>
+        <tbody>${d.topSkus.map(p => `<tr><td>${esc(p.name)}</td>
+          <td class="n">${p.qty}</td><td class="r">${money(p.revenue)}</td></tr>`).join('')}</tbody></table></div>
+  </div>
+  ${d.uncostedLines ? `<p class="foot">${d.uncostedLines} sold line(s) have no cost recorded and are
+    excluded from profit and margin; their revenue is still counted.</p>` : ''}
+  <p class="foot">Revenue is net of discounts and excludes GST. Monthly overheads, EBITDA and tax are not included.</p>
+  <p class="noprint" style="margin-top:12px;color:#6b6253;font-size:11px;">
+    Press Ctrl&nbsp;+&nbsp;P (or Cmd&nbsp;+&nbsp;P) to print, or save as PDF.</p>
+</body></html>`;
+
+  const blob = new Blob([html], { type: 'text/html' });
+  const url = URL.createObjectURL(blob);
+  const win = window.open(url, '_blank');
+  if (!win) CDATA.downloadBlob(html, 'Sales report - ' + CDATA.isoToday() + '.html', 'text/html');
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
 
 /* ---------------- Payments ----------------
    Money owed on sales already recorded. Nothing here is a second source of
