@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v33'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v34'; // bump on every deploy so you can confirm you're on the latest
 
 const State = {
   catalog: [],
@@ -964,6 +964,27 @@ function invCard(item, qty) {
       <button class="inv-remove" data-untrack="${esc(item.sku)}" title="Stop tracking this item">Remove</button>
     </div>
   </div>`;
+}
+
+/* The stepper, the quantity box and Remove on each stock card. Delegated from
+   #inventoryList, so cards re-rendering never leaves a dead control behind. */
+function onInventoryClick(e) {
+  const inc = e.target.closest('[data-inc]');
+  if (inc) { CDATA.adjustStock(inc.dataset.inc, 1); afterInventoryChange(); return; }
+  const dec = e.target.closest('[data-dec]');
+  if (dec) { CDATA.adjustStock(dec.dataset.dec, -1); afterInventoryChange(); return; }
+  const rm = e.target.closest('[data-untrack]');
+  if (rm) {
+    if (confirm('Stop tracking this item? Its stock count is forgotten, but the product stays in the catalogue.')) {
+      CDATA.untrackStock(rm.dataset.untrack);
+      afterInventoryChange();
+    }
+  }
+}
+
+function onInventoryChange(e) {
+  const qt = e.target.closest('[data-qty]');
+  if (qt) { CDATA.setStock(qt.dataset.qty, qt.value); afterInventoryChange(); }
 }
 
 /* ---------------- Inventory export ----------------
