@@ -31,6 +31,7 @@
     <button id="btnSaved" title="Load a saved quotation">Saved Quotes</button>
     <button id="btnInventory" title="Stock / inventory list">Inventory</button>
     <button id="btnPayments" title="Money owed on recorded sales">Payments</button>
+    <button id="btnDashboard" title="Revenue, profit and what is owed">Dashboard</button>
     <button id="btnSettings" title="Company details, GST, terms">Settings</button>
     <button id="btnNew" class="primary" title="Start a fresh quotation">+ New Quote</button>
   </header>
@@ -112,6 +113,20 @@
         </div>
       </div>
     </section>
+    <!-- DASHBOARD (full view, toggled from the topbar) -->
+    <section class="inventory-view" id="dashboardView">
+      <div class="inv-head">
+        <div class="inv-head-top">
+          <h2>Dashboard</h2>
+          <div class="inv-head-actions">
+            <div class="chips" id="dashRange"></div>
+            <button id="btnDashClose" class="mini-btn">Back to catalogue</button>
+          </div>
+        </div>
+      </div>
+      <div class="dash-body" id="dashboardBody"></div>
+    </section>
+
     <!-- PAYMENTS (full view, toggled from the topbar) -->
     <section class="inventory-view" id="paymentsView">
       <div class="inv-head">

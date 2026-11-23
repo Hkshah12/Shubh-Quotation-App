@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v35'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v36'; // bump on every deploy so you can confirm you're on the latest
 
 const State = {
   catalog: [],
@@ -44,6 +44,8 @@ async function init() {
         renderInvChips();
         renderInventory($('invSearch').value);
       }
+      if (document.body.classList.contains('pay-mode')) renderPayments();
+      if (document.body.classList.contains('dash-mode')) renderDashboard();
       renderCatalog(); // reflect synced stock levels on the catalog badges
     });
   }
@@ -325,6 +327,10 @@ function bindUI() {
   $('inventoryList').addEventListener('change', onInventoryChange);
   $('invSearch').addEventListener('input', e => renderInventory(e.target.value));
   $('btnInvClose').addEventListener('click', closeInventory);
+  // Dashboard
+  $('btnDashboard').addEventListener('click', openDashboard);
+  $('btnDashClose').addEventListener('click', closeDashboard);
+  $('dashRange').addEventListener('click', onDashRangeClick);
   // Payments
   $('btnPayments').addEventListener('click', openPayments);
   $('btnPayClose').addEventListener('click', closePayments);
@@ -990,6 +996,213 @@ function onInventoryClick(e) {
 function onInventoryChange(e) {
   const qt = e.target.closest('[data-qty]');
   if (qt) { CDATA.setStock(qt.dataset.qty, qt.value); afterInventoryChange(); }
+}
+
+/* ---------------- Dashboard ----------------
+   The trading numbers, computed in the browser from the same recorded sales
+   Shubh Pulse reads out of Firestore. The formulas below deliberately mirror
+   engine.py line for line - two places showing the same figure differently is
+   worse than only showing it once.
+
+   In particular, margin is measured against the revenue whose cost we actually
+   know (costedNet), never against all revenue: a line with no cost entered is
+   left out of profit entirely rather than counted as free stock. */
+
+const DASH_RANGES = [
+  { key: '7',   label: '7 days' },
+  { key: '30',  label: '30 days' },
+  { key: '90',  label: '3 months' },
+  { key: '365', label: '12 months' },
+  { key: 'all', label: 'All time' },
+];
+
+function openDashboard() {
+  State.dashRange = State.dashRange || '90';
+  document.body.classList.add('dash-mode');
+  renderDashboard();
+}
+
+function closeDashboard() {
+  document.body.classList.remove('dash-mode');
+  renderCatalog();
+}
+
+function dashCutoff(key) {
+  if (key === 'all') return '0000-01-01';
+  const d = new Date();
+  d.setDate(d.getDate() - Number(key));
+  // Local date parts, not toISOString(): that converts to UTC, and at 00:30 in
+  // IST it reports yesterday, quietly shifting the window by a day.
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')
+       + '-' + String(d.getDate()).padStart(2, '0');
+}
+
+function computeDashboard(range) {
+  const cutoff = dashCutoff(range);
+  const sales = CDATA.listPurchases()
+    .filter(p => p.status !== 'cancelled' && (p.date_iso || '') >= cutoff);
+
+  let netRevenue = 0, costedNet = 0, cogs = 0, gst = 0, uncostedLines = 0;
+  const byClient = {}, bySku = {}, byMonth = {};
+
+  sales.forEach(p => {
+    (p.items || []).forEach(l => {
+      const qty = Number(l.qty) || 0;
+      const net = (Number(l.unit_price_net) || 0) * qty;
+      netRevenue += net;
+      if (l.unit_cost !== null && l.unit_cost !== undefined) {
+        costedNet += net;
+        cogs += (Number(l.unit_cost) || 0) * qty;
+      } else {
+        uncostedLines++;
+      }
+      const sku = l.sku || '—';
+      const s = bySku[sku] || (bySku[sku] = { sku, name: l.name || sku, qty: 0, revenue: 0 });
+      s.qty += qty; s.revenue += net;
+    });
+    gst += Number(p.gst_total) || 0;
+
+    const client = ((p.customer && p.customer.name) || '—').trim() || '—';
+    const c = byClient[client] || (byClient[client] = { client, revenue: 0, orders: 0 });
+    c.revenue += Number(p.net_total) || 0;
+    c.orders++;
+
+    const m = (p.date_iso || '').slice(0, 7);
+    if (m) byMonth[m] = (byMonth[m] || 0) + (Number(p.net_total) || 0);
+  });
+
+  const grossProfit = costedNet - cogs;
+  const marginPct = costedNet > 0 ? (grossProfit / costedNet) * 100 : null;
+  const coveragePct = netRevenue > 0 ? (costedNet / netRevenue) * 100 : 100;
+
+  const owing = CDATA.listReceivables();
+  const today = CDATA.isoToday();
+  const outstanding = owing.reduce((n, p) => n + CDATA.outstandingOf(p), 0);
+  const overdue = owing.filter(p => CDATA.isPaymentOverdue(p, today));
+  const overdueAmt = overdue.reduce((n, p) => n + CDATA.outstandingOf(p), 0);
+
+  const invMap = CDATA.inventoryMap();
+  let stockValue = 0, stockUnits = 0;
+  Object.keys(invMap).forEach(sku => {
+    const it = State.catalog.find(c => c.sku === sku);
+    stockUnits += invMap[sku];
+    stockValue += invMap[sku] * ((it && Number(it.price)) || 0);
+  });
+
+  return {
+    orders: sales.length, netRevenue, grossRevenue: netRevenue + gst, gst,
+    cogs, costedNet, grossProfit, marginPct, coveragePct, uncostedLines,
+    outstanding, overdueAmt, overdueCount: overdue.length,
+    stockValue, stockUnits,
+    topClients: Object.values(byClient).sort((x, y) => y.revenue - x.revenue).slice(0, 8),
+    topSkus: Object.values(bySku).sort((x, y) => y.revenue - x.revenue).slice(0, 8),
+    months: Object.keys(byMonth).sort().map(m => ({ month: m, revenue: byMonth[m] })),
+  };
+}
+
+/* A plain inline SVG bar chart. No chart library: nothing to load from a CDN,
+   so it works offline and needs no change to the content security policy. */
+function dashChart(months) {
+  if (!months.length) return '<p class="dash-none">No sales in this period.</p>';
+  const W = 720, H = 190, padL = 8, padB = 26, padT = 12;
+  const max = Math.max(...months.map(m => m.revenue), 1);
+  const n = months.length;
+  const slot = (W - padL * 2) / n;
+  const bw = Math.max(6, Math.min(46, slot * 0.62));
+
+  const bars = months.map((m, i) => {
+    const h = Math.max(1, (m.revenue / max) * (H - padT - padB));
+    const x = padL + slot * i + (slot - bw) / 2;
+    const y = H - padB - h;
+    const label = m.month.slice(5) + '/' + m.month.slice(2, 4);
+    return `<g>
+      <title>${esc(label)} — ${esc(fmt(m.revenue))}</title>
+      <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}"
+            rx="3" fill="var(--primary)" opacity="${i === n - 1 ? '1' : '.78'}"/>
+      ${slot > 26 ? `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 9}" text-anchor="middle"
+            font-size="10" fill="var(--sub)">${esc(label)}</text>` : ''}
+    </g>`;
+  }).join('');
+
+  return `<svg viewBox="0 0 ${W} ${H}" class="dash-svg" role="img"
+     aria-label="Net revenue by month">
+    <line x1="${padL}" y1="${H - padB}" x2="${W - padL}" y2="${H - padB}" stroke="var(--border)"/>
+    ${bars}
+  </svg>`;
+}
+
+function renderDashboard() {
+  const box = $('dashboardBody');
+  if (!box) return;
+
+  const chips = $('dashRange');
+  if (chips) {
+    chips.innerHTML = DASH_RANGES.map(r =>
+      `<button class="chip ${State.dashRange === r.key ? 'active' : ''}" data-dashrange="${r.key}">${r.label}</button>`
+    ).join('');
+  }
+
+  const d = computeDashboard(State.dashRange);
+
+  const kpi = (label, value, sub, cls) =>
+    `<div class="dash-kpi ${cls || ''}">
+       <div class="dk-label">${label}</div>
+       <div class="dk-value">${value}</div>
+       <div class="dk-sub">${sub || ''}</div>
+     </div>`;
+
+  const marginText = d.marginPct === null
+    ? 'no cost recorded yet'
+    : `margin ${d.marginPct.toFixed(1)}%` +
+      (d.uncostedLines ? ` · on ${d.coveragePct.toFixed(0)}% of revenue` : '');
+
+  const rows = (list, cols) => list.length
+    ? `<table class="dash-table"><tbody>${list.map(cols).join('')}</tbody></table>`
+    : '<p class="dash-none">Nothing yet.</p>';
+
+  box.innerHTML = `
+    <div class="dash-kpis">
+      ${kpi('Net revenue', fmt(d.netRevenue), `${d.orders} sale${d.orders === 1 ? '' : 's'} · ex-GST`)}
+      ${kpi('Gross profit', fmt(d.grossProfit), marginText, d.grossProfit < 0 ? 'neg' : '')}
+      ${kpi('Outstanding', fmt(d.outstanding),
+            d.overdueCount ? `${fmt(d.overdueAmt)} overdue` : 'nothing overdue',
+            d.overdueCount ? 'neg' : '')}
+      ${kpi('Stock on hand', fmt(d.stockValue), `${d.stockUnits.toLocaleString('en-IN')} units at list`)}
+    </div>
+
+    ${d.uncostedLines ? `<div class="dash-warn">${d.uncostedLines === 1
+        ? '1 sold line has no cost recorded, so it is left out of profit and margin. Its revenue still counts.'
+        : d.uncostedLines + ' sold lines have no cost recorded, so they are left out of profit and margin. Their revenue still counts.'}</div>` : ''}
+
+    <div class="dash-panel">
+      <h3>Net revenue by month</h3>
+      ${dashChart(d.months)}
+    </div>
+
+    <div class="dash-cols">
+      <div class="dash-panel">
+        <h3>Top customers</h3>
+        ${rows(d.topClients, c => `<tr><td>${esc(c.client)}</td>
+          <td class="dash-n">${c.orders}</td>
+          <td class="dash-r">${fmt(c.revenue)}</td></tr>`)}
+      </div>
+      <div class="dash-panel">
+        <h3>Top products</h3>
+        ${rows(d.topSkus, s => `<tr><td title="${esc(s.name)}">${esc(s.name)}</td>
+          <td class="dash-n">${s.qty}</td>
+          <td class="dash-r">${fmt(s.revenue)}</td></tr>`)}
+      </div>
+    </div>
+
+    <p class="dash-foot">Revenue and profit come from recorded purchases, the same data Shubh Pulse reads.
+      Monthly overheads, EBITDA and tax stay in Pulse.</p>`;
+}
+
+function onDashRangeClick(e) {
+  const b = e.target.closest('[data-dashrange]');
+  if (!b) return;
+  State.dashRange = b.dataset.dashrange;
+  renderDashboard();
 }
 
 /* ---------------- Payments ----------------
