@@ -264,6 +264,95 @@
     return { ok: true, stockRestored: restored };
   }
 
+  /* ---------- payments against a recorded sale ----------
+     A sale is unpaid, part paid or paid. Rather than storing that as a flag
+     somebody has to remember to update, it is derived from the receipts
+     themselves, so the status can never disagree with the money. */
+  const PAYMENT_TERMS_DAYS = 30;
+
+  function paidTotal(rec) {
+    return ((rec && rec.payments) || [])
+      .reduce((n, p) => n + (Number(p.amount) || 0), 0);
+  }
+
+  function outstandingOf(rec) {
+    const total = Number(rec && rec.total_amount) || 0;
+    // Rounded to paise: floating point leaves 0.0000001 behind on a sale that
+    // was in fact settled, which would show as permanently part paid.
+    return Math.round((total - paidTotal(rec)) * 100) / 100;
+  }
+
+  function paymentStatusOf(rec) {
+    const paid = paidTotal(rec);
+    if (paid <= 0) return 'unpaid';
+    return outstandingOf(rec) <= 0 ? 'paid' : 'partial';
+  }
+
+  // Overdue means money still owed past the due date, not merely a date gone by.
+  function isPaymentOverdue(rec, today) {
+    if (!rec || !rec.due_date) return false;
+    if (outstandingOf(rec) <= 0) return false;
+    return rec.due_date < (today || isoToday());
+  }
+
+  function recordPayment(purchaseId, payment) {
+    const all = readPurchases();
+    const rec = all.find(p => p.id === purchaseId);
+    if (!rec) return { ok: false, error: 'That sale could not be found.' };
+
+    const amount = Number(payment && payment.amount) || 0;
+    if (amount <= 0) return { ok: false, error: 'Enter an amount above zero.' };
+
+    const owed = outstandingOf(rec);
+    if (amount - owed > 0.005) {
+      return { ok: false, error: 'That is more than the ' + owed.toFixed(2)
+               + ' still outstanding on this sale.' };
+    }
+
+    rec.payments = (rec.payments || []).concat([{
+      id: 'pay-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+      date: (payment && payment.date) || isoToday(),
+      amount,
+      method: (payment && payment.method) || '',
+      note: (payment && payment.note) || '',
+    }]);
+    rec.amount_paid = paidTotal(rec);
+    rec.payment_status = paymentStatusOf(rec);
+    writePurchases(all);
+    notify('purchases', 'put', rec.id, rec);
+    return { ok: true, outstanding: outstandingOf(rec), status: rec.payment_status };
+  }
+
+  function deletePayment(purchaseId, paymentId) {
+    const all = readPurchases();
+    const rec = all.find(p => p.id === purchaseId);
+    if (!rec) return { ok: false, error: 'That sale could not be found.' };
+    rec.payments = (rec.payments || []).filter(p => p.id !== paymentId);
+    rec.amount_paid = paidTotal(rec);
+    rec.payment_status = paymentStatusOf(rec);
+    writePurchases(all);
+    notify('purchases', 'put', rec.id, rec);
+    return { ok: true, outstanding: outstandingOf(rec) };
+  }
+
+  function setPaymentDue(purchaseId, iso) {
+    const all = readPurchases();
+    const rec = all.find(p => p.id === purchaseId);
+    if (!rec) return { ok: false };
+    rec.due_date = iso || '';
+    writePurchases(all);
+    notify('purchases', 'put', rec.id, rec);
+    return { ok: true };
+  }
+
+  /* Every sale with money still owed, soonest due first. Sales with no due
+     date sort last rather than being treated as overdue. */
+  function listReceivables() {
+    return readPurchases()
+      .filter(p => p.status !== 'cancelled' && outstandingOf(p) > 0)
+      .sort((a, b) => (a.due_date || '9999-12-31').localeCompare(b.due_date || '9999-12-31'));
+  }
+
   // How much of each quotation line has already been recorded as bought.
   function purchasedQtyByLine(quoteId) {
     const tally = {};
@@ -407,6 +496,12 @@
       total_amount: netTotal + gstTotal + shipping,
       status: 'confirmed',
       recordedBy: (extra && extra.by) || '',
+      // Money owed, kept on the sale itself because that is where the amount
+      // lives. Default terms are 30 days and the date is editable per sale.
+      due_date: isoFrom(null, Date.now() + PAYMENT_TERMS_DAYS * 86400000) || '',
+      payments: [],
+      amount_paid: 0,
+      payment_status: 'unpaid',
     };
 
     // Deduct before saving, so the record carries the movement it caused.
@@ -646,6 +741,8 @@
     saveQuotation, listQuotations, getQuotation, updateQuotationMeta, deleteQuotation,
     recordPurchase, previewPurchase, listPurchases, getPurchase, savePurchase, deletePurchase,
     purchasesForQuote, purchasedQtyByLine, nextPurchaseNo, quotedNetUnits,
+    recordPayment, deletePayment, setPaymentDue, listReceivables,
+    paidTotal, outstandingOf, paymentStatusOf, isPaymentOverdue, PAYMENT_TERMS_DAYS,
     listCustomers, getCustomer, saveCustomer, deleteCustomer,
     getStock, hasStock, setStock, adjustStock, untrackStock, listInventory, inventoryMap,
     applyStockForPurchase, revertStockForPurchase,

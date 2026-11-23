@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v34'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v35'; // bump on every deploy so you can confirm you're on the latest
 
 const State = {
   catalog: [],
@@ -325,6 +325,11 @@ function bindUI() {
   $('inventoryList').addEventListener('change', onInventoryChange);
   $('invSearch').addEventListener('input', e => renderInventory(e.target.value));
   $('btnInvClose').addEventListener('click', closeInventory);
+  // Payments
+  $('btnPayments').addEventListener('click', openPayments);
+  $('btnPayClose').addEventListener('click', closePayments);
+  $('paymentsList').addEventListener('click', onPaymentsClick);
+  $('paymentsList').addEventListener('change', onPaymentsChange);
   $('btnInvAdd').addEventListener('click', openInvAdd);
   $('btnInvExport').addEventListener('click', exportInventory);
   $('invAddSearch').addEventListener('input', e => renderInvAdd(e.target.value));
@@ -985,6 +990,208 @@ function onInventoryClick(e) {
 function onInventoryChange(e) {
   const qt = e.target.closest('[data-qty]');
   if (qt) { CDATA.setStock(qt.dataset.qty, qt.value); afterInventoryChange(); }
+}
+
+/* ---------------- Payments ----------------
+   Money owed on sales already recorded. Nothing here is a second source of
+   truth: the amount comes from the purchase, and paid / part paid / unpaid is
+   derived from the receipts, so a status can never drift from the money. */
+
+function openPayments() {
+  document.body.classList.add('pay-mode');
+  renderPayments();
+}
+
+function closePayments() {
+  document.body.classList.remove('pay-mode');
+  renderCatalog();
+}
+
+function renderPayments() {
+  const box = $('paymentsList');
+  if (!box) return;
+  const owing = CDATA.listReceivables();
+  const today = CDATA.isoToday();
+
+  const stats = $('payStats');
+  if (stats) {
+    const total = owing.reduce((n, p) => n + CDATA.outstandingOf(p), 0);
+    const overdue = owing.filter(p => CDATA.isPaymentOverdue(p, today));
+    const overdueAmt = overdue.reduce((n, p) => n + CDATA.outstandingOf(p), 0);
+    const stat = (label, val, cls) =>
+      `<div class="inv-stat ${cls || ''}"><span class="isv">${val}</span><span class="isl">${label}</span></div>`;
+    stats.innerHTML = stat('sales awaiting payment', owing.length)
+      + stat('total outstanding', fmt(total))
+      + stat('overdue', overdue.length, overdue.length ? 'bad' : '')
+      + stat('overdue value', fmt(overdueAmt), overdueAmt ? 'bad' : '');
+  }
+
+  if (!owing.length) {
+    box.innerHTML = `<div class="empty"><div>Nothing outstanding. Every recorded sale has been paid in full.</div></div>`;
+    return;
+  }
+
+  box.innerHTML = owing.map(p => {
+    const out = CDATA.outstandingOf(p);
+    const paid = CDATA.paidTotal(p);
+    const od = CDATA.isPaymentOverdue(p, today);
+    const days = p.due_date ? daysBetween(p.due_date, today) : null;
+    const when = !p.due_date ? '<span class="pay-nodue">no due date set</span>'
+      : od ? `<span class="pay-late">${days} day${days === 1 ? '' : 's'} overdue</span>`
+      : days === 0 ? `<span class="pay-today">due today</span>`
+      : `<span class="pay-soon">due in ${-days} day${days === -1 ? '' : 's'}</span>`;
+
+    const receipts = (p.payments || []).map(r =>
+      `<li>${esc(CDATA.displayDate(r.date) || r.date)} — <b>${fmt(r.amount)}</b>${r.method ? ' · ' + esc(r.method) : ''}
+        <button class="pay-del" data-delpay="${esc(p.id)}|${esc(r.id)}" title="Remove this receipt">×</button></li>`).join('');
+
+    return `<div class="pay-card ${od ? 'overdue' : ''}" data-pid="${esc(p.id)}">
+      <div class="pay-top">
+        <div>
+          <div class="pay-id"><b>${esc(p.purchaseNo || p.id)}</b>
+            <span class="pay-badge ${out <= 0 ? 'ok' : paid > 0 ? 'part' : 'none'}">
+              ${out <= 0 ? 'Paid' : paid > 0 ? 'Part paid' : 'Unpaid'}</span>${when}</div>
+          <div class="pay-client">${esc((p.customer && p.customer.name) || '—')} · ${esc(p.date_display || p.date_iso || '')}</div>
+        </div>
+        <div class="pay-amounts">
+          <div class="pay-out">${fmt(out)}</div>
+          <div class="pay-of">outstanding of ${fmt(p.total_amount || 0)}</div>
+        </div>
+      </div>
+      ${receipts ? `<ul class="pay-receipts">${receipts}</ul>` : ''}
+      <div class="pay-controls">
+        <label class="qc-field">Due date
+          <input type="date" data-paydue="${esc(p.id)}" value="${esc(p.due_date || '')}"/></label>
+        <label class="qc-field">Amount received
+          <input type="number" min="0" step="0.01" placeholder="${out.toFixed(2)}" data-payamt="${esc(p.id)}"/></label>
+        <label class="qc-field">Method
+          <input type="text" placeholder="NEFT / cheque / cash" data-paymethod="${esc(p.id)}"/></label>
+        <button class="qc-btn primary" data-paysave="${esc(p.id)}">Record payment</button>
+        <button class="qc-btn" data-payremind="${esc(p.id)}" title="Add a reminder to your phone calendar">Remind me</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+/* Whole days from `to` back to `from`: negative when the due date is ahead. */
+function daysBetween(fromISO, toISO) {
+  const a = new Date(fromISO + 'T00:00:00');
+  const b = new Date(toISO + 'T00:00:00');
+  return Math.round((b - a) / 86400000);
+}
+
+function onPaymentsClick(e) {
+  const save = e.target.closest('[data-paysave]');
+  if (save) {
+    const id = save.dataset.paysave;
+    const amt = (document.querySelector(`[data-payamt="${CSS.escape(id)}"]`) || {}).value;
+    const method = (document.querySelector(`[data-paymethod="${CSS.escape(id)}"]`) || {}).value || '';
+    const res = CDATA.recordPayment(id, { amount: amt, method: method.trim() });
+    if (!res.ok) return alert(res.error || 'Could not record that payment.');
+    renderPayments();
+    alert(res.status === 'paid'
+      ? 'Payment recorded. This sale is now settled in full.'
+      : `Payment recorded. ${fmt(res.outstanding)} still outstanding.`);
+    return;
+  }
+  const rm = e.target.closest('[data-delpay]');
+  if (rm) {
+    const [pid, payid] = rm.dataset.delpay.split('|');
+    if (!confirm('Remove this receipt? The balance owed goes back up.')) return;
+    CDATA.deletePayment(pid, payid);
+    renderPayments();
+    return;
+  }
+  const rem = e.target.closest('[data-payremind]');
+  if (rem) { remindPayment(rem.dataset.payremind); return; }
+}
+
+function onPaymentsChange(e) {
+  const due = e.target.closest('[data-paydue]');
+  if (due) { CDATA.setPaymentDue(due.dataset.paydue, due.value); renderPayments(); }
+}
+
+/* ---------------- Calendar reminder ----------------
+   An .ics file rather than a web push. A static site has no server awake on
+   the due date to send anything, so the phone's own calendar does the
+   reminding: it syncs, it works offline, and it costs nothing.
+
+   The UID is derived from the sale, so re-sending the reminder after changing
+   the due date updates that calendar entry instead of adding a second one. */
+function remindPayment(purchaseId) {
+  const p = CDATA.listPurchases().find(x => x.id === purchaseId);
+  if (!p) return alert('That sale could not be found.');
+  if (!p.due_date) return alert('Set a due date first, then add the reminder.');
+
+  const out = CDATA.outstandingOf(p);
+  const client = (p.customer && p.customer.name) || 'customer';
+  const stamp = (iso) => String(iso || '').replace(/-/g, '');
+  const utc = new Date().toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+
+  // Day after the due date: an all-day VEVENT's DTEND is exclusive.
+  const end = new Date(p.due_date + 'T00:00:00');
+  end.setDate(end.getDate() + 1);
+  const endISO = end.getFullYear() + String(end.getMonth() + 1).padStart(2, '0')
+               + String(end.getDate()).padStart(2, '0');
+
+  // Fold at 75 octets and escape per RFC 5545, or Apple Calendar rejects the file.
+  const esc5545 = (t) => String(t).replace(/\\/g, '\\\\').replace(/;/g, '\\;')
+                                  .replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+  /* RFC 5545 counts OCTETS, not characters, and the rupee sign is three bytes
+     each. Folding on string length let a long client name reach 77 octets,
+     which a strict parser is entitled to reject. Split on encoded length and
+     never mid-codepoint. */
+  const fold = (line) => {
+    const enc = new TextEncoder();
+    const out = [];
+    let cur = '', used = 0;            // 73 octets + '\r\n' per line
+    for (const ch of line) {
+      const n = enc.encode(ch).length;
+      if (used + n > 73) { out.push(cur); cur = ' ' + ch; used = 1 + n; }
+      else { cur += ch; used += n; }
+    }
+    out.push(cur);
+    return out.join('\r\n');
+  };
+
+  const summary = `Payment due: ${client} — ${fmt(out)}`;
+  const desc = `${p.purchaseNo || p.id} for ${client}.\n`
+             + `Outstanding ${fmt(out)} of ${fmt(p.total_amount || 0)}.\n`
+             + `Recorded ${p.date_display || p.date_iso || ''}.`;
+
+  const lines = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//Shubh Enterprise//Quotation App//EN',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    'BEGIN:VEVENT',
+    `UID:payment-${esc5545(p.id)}@shubhenterprise`,
+    `DTSTAMP:${utc}`,
+    // A bump each time, so an updated due date replaces the old entry.
+    `SEQUENCE:${Math.floor(Date.now() / 1000)}`,
+    `DTSTART;VALUE=DATE:${stamp(p.due_date)}`,
+    `DTEND;VALUE=DATE:${endISO}`,
+    fold(`SUMMARY:${esc5545(summary)}`),
+    fold(`DESCRIPTION:${esc5545(desc)}`),
+    'STATUS:CONFIRMED',
+    'BEGIN:VALARM',
+    'ACTION:DISPLAY',
+    fold(`DESCRIPTION:${esc5545(summary)}`),
+    // All-day events start at midnight, so +9h lands the alert at 9am.
+    'TRIGGER:PT9H',
+    'END:VALARM',
+    'END:VEVENT',
+    'END:VCALENDAR',
+  ];
+  const ics = lines.join('\r\n') + '\r\n';
+
+  const name = 'Payment reminder - ' + String(p.purchaseNo || p.id).replace(/[^\w\-]/g, '_') + '.ics';
+  CDATA.downloadBlob(ics, name, 'text/calendar;charset=utf-8');
+  alert('Calendar reminder downloaded.\n\nOpen it on your phone and your calendar will '
+      + 'add it, with an alert at 9am on ' + (CDATA.displayDate(p.due_date) || p.due_date)
+      + '.\n\nRe-adding it after changing the due date updates the same entry rather than '
+      + 'creating a second one.');
 }
 
 /* ---------------- Inventory export ----------------

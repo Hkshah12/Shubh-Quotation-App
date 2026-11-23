@@ -133,8 +133,9 @@ header.topbar {
 /* A third pane in .main. The body class swaps which panes are visible, so the
    catalogue and quotation keep their own state while stock is being counted. */
 .inventory-view { display: none; flex-direction: column; min-height: 0; overflow-y: auto; background: var(--bg); }
-body.inv-mode .catalog, body.inv-mode .quote, body.inv-mode .mobile-cart-bar { display: none !important; }
-body.inv-mode .inventory-view { display: flex; grid-column: 1 / -1; }
+body.inv-mode .catalog, body.inv-mode .quote, body.inv-mode .mobile-cart-bar,
+body.inv-mode #paymentsView { display: none !important; }
+body.inv-mode #inventoryView { display: flex; grid-column: 1 / -1; }
 
 .inv-head { padding: 14px 16px 0; position: sticky; top: 0; background: var(--bg); z-index: 2; }
 .inv-head-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
@@ -173,6 +174,43 @@ body.inv-mode .inventory-view { display: flex; grid-column: 1 / -1; }
      stock can only ever be decreased. Let Remove wrap underneath instead. */
   .inv-card-foot { flex-wrap: wrap; row-gap: 6px; }
   .inv-card-foot .stepper { flex-shrink: 0; }
+}
+
+/* ---------- Payments view ---------- */
+/* Toggle by id, not by the shared .inventory-view class: #paymentsView wears
+   that class for its layout, so hiding .inventory-view in pay-mode hid the
+   payments view itself, and inv-mode would have shown both at once. */
+body.pay-mode .catalog, body.pay-mode .quote, body.pay-mode .mobile-cart-bar,
+body.pay-mode #inventoryView { display: none !important; }
+body.pay-mode #paymentsView { display: flex; grid-column: 1 / -1; }
+
+.pay-list { padding: 14px 16px 24px; display: flex; flex-direction: column; gap: 12px; }
+.pay-card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); padding: 13px 15px; }
+.pay-card.overdue { border-color: #f0b7b0; background: #fffafa; }
+.pay-top { display: flex; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.pay-id { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 14px; }
+.pay-client { color: var(--sub); font-size: 12.5px; margin-top: 3px; }
+.pay-amounts { text-align: right; }
+.pay-out { font-family: var(--serif); font-weight: 800; font-size: 19px; color: var(--primary); }
+.pay-of { font-size: 11px; color: var(--sub); }
+.pay-badge { font-size: 10.5px; font-weight: 800; padding: 2px 8px; border-radius: 5px; }
+.pay-badge.none { background: #fdecea; color: #b3261e; }
+.pay-badge.part { background: #fff3e0; color: #b26a00; }
+.pay-badge.ok   { background: #e6f4ea; color: #1e7e34; }
+.pay-late  { font-size: 11.5px; font-weight: 700; color: #b3261e; }
+.pay-today { font-size: 11.5px; font-weight: 700; color: #b26a00; }
+.pay-soon, .pay-nodue { font-size: 11.5px; color: var(--sub); }
+.pay-receipts { margin: 9px 0 0; padding-left: 18px; font-size: 12.5px; color: var(--sub); }
+.pay-receipts li { margin: 2px 0; }
+.pay-del { background: none; border: none; color: var(--sub); font-size: 14px; line-height: 1; padding: 0 4px; }
+.pay-del:hover { color: var(--primary); }
+.pay-controls { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; margin-top: 11px;
+  padding-top: 11px; border-top: 1px solid var(--border); }
+.pay-controls .qc-field input { min-width: 128px; }
+
+@media (max-width: 760px) {
+  .pay-controls { gap: 8px; }
+  .pay-controls .qc-btn { flex: 1; }
 }
 
 /* ---------- Quotation panel (right) ---------- */
