@@ -111,6 +111,28 @@
         </div>
       </div>
     </section>
+    <!-- INVENTORY (full view, toggled from the topbar) -->
+    <section class="inventory-view" id="inventoryView">
+      <div class="inv-head">
+        <div class="inv-head-top">
+          <h2>Inventory</h2>
+          <div class="inv-head-actions">
+            <button id="btnInvAdd" class="mini-btn">+ Add items</button>
+            <button id="btnInvExport" class="mini-btn" title="Printable stock sheet">Export</button>
+            <button id="btnInvClose" class="mini-btn">Back to catalogue</button>
+          </div>
+        </div>
+        <div class="inv-stats" id="invStats"></div>
+        <div class="inv-tools">
+          <div class="search">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+            <input id="invSearch" type="text" placeholder="Search stock by name, SKU or brand…"/>
+          </div>
+          <div class="chips" id="invChips"></div>
+        </div>
+      </div>
+      <div class="inv-grid" id="inventoryList"></div>
+    </section>
   </div>
 
   <!-- Mobile-only: bottom bar to open the quotation panel -->
@@ -162,13 +184,15 @@
   </div>
 </div>
 
-<!-- INVENTORY MODAL -->
-<div class="modal-backdrop" id="inventoryModal">
+
+
+<!-- ADD TO INVENTORY MODAL -->
+<div class="modal-backdrop" id="invAddModal">
   <div class="modal">
-    <header><h2>Inventory</h2><button class="close" data-close>&times;</button></header>
+    <header><h2>Add items to inventory</h2><button class="close" data-close>&times;</button></header>
     <div class="content">
-      <div class="inv-search"><input id="invSearch" type="text" placeholder="Search a product to add or adjust its stock…"/></div>
-      <div id="inventoryList"></div>
+      <div class="inv-search"><input id="invAddSearch" type="text" placeholder="Search the catalogue…"/></div>
+      <div id="invAddList"></div>
     </div>
   </div>
 </div>

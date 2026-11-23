@@ -255,9 +255,13 @@
   function getPurchase(id) { return readPurchases().find(p => p.id === id) || null; }
   function purchasesForQuote(quoteId) { return readPurchases().filter(p => p.quoteId === quoteId); }
   function deletePurchase(id) {
+    // Put the stock back first: once the record is gone, what it took is gone
+    // with it and the shelf count stays wrong for good.
+    const rec = readPurchases().find(p => p.id === id);
+    const restored = rec ? revertStockForPurchase(rec) : 0;
     writePurchases(readPurchases().filter(p => p.id !== id));
     notify('purchases', 'del', id);
-    return { ok: true };
+    return { ok: true, stockRestored: restored };
   }
 
   // How much of each quotation line has already been recorded as bought.
@@ -404,6 +408,14 @@
       status: 'confirmed',
       recordedBy: (extra && extra.by) || '',
     };
+
+    // Deduct before saving, so the record carries the movement it caused.
+    // Only this device deducts: the stock change syncs to the others on its
+    // own, and deducting again when the purchase arrives there would double it.
+    const moved = applyStockForPurchase(lines);
+    rec.stock_applied = moved.applied;
+    rec.stock_short = moved.short;
+
     savePurchase(rec);
 
     // Mirror the result back onto the quotation so its status stays truthful.
@@ -423,7 +435,8 @@
       notify('quotes', 'put', quoteId, quote);
     }
 
-    return { ok: true, id: rec.id, purchaseNo, total: rec.total_amount, lines: lines.length };
+    return { ok: true, id: rec.id, purchaseNo, total: rec.total_amount, lines: lines.length,
+             stockApplied: moved.applied, stockShort: moved.short };
   }
 
   // ---------- customer directory (per-device) ----------
@@ -477,6 +490,46 @@
     return { ok: true, id, qty: q };
   }
   function adjustStock(sku, delta) { return setStock(sku, getStock(sku) + (Number(delta) || 0)); }
+
+  /* Take stock off the shelf for a purchase.
+
+     Only SKUs that are actually being tracked move: setting stock on an item
+     you have never counted would invent an opening balance of zero and then
+     report it as oversold, which is noise rather than information.
+
+     What is deducted is written onto the purchase record, so reversing it
+     later subtracts exactly what was added and not whatever the catalogue
+     happens to say by then. */
+  function applyStockForPurchase(lines) {
+    const applied = {}, short = {};
+    (lines || []).forEach(l => {
+      const sku = l.sku;
+      const want = Math.max(0, Math.floor(Number(l.qty) || 0));
+      if (!sku || !want || !hasStock(sku)) return;
+      const have = getStock(sku);
+      const take = Math.min(have, want);
+      if (take > 0) {
+        setStock(sku, have - take);
+        applied[sku] = (applied[sku] || 0) + take;
+      }
+      if (want > take) short[sku] = (short[sku] || 0) + (want - take);
+    });
+    return { applied, short };
+  }
+
+  /* Put back exactly what a purchase took, for a cancellation or a deletion.
+     Driven by the record's own stock_applied map, so an item untracked since
+     the sale stays untracked rather than springing back into the list. */
+  function revertStockForPurchase(rec) {
+    const applied = (rec && rec.stock_applied) || {};
+    let restored = 0;
+    Object.keys(applied).forEach(sku => {
+      if (!hasStock(sku)) return;
+      const n = Number(applied[sku]) || 0;
+      if (n > 0) { setStock(sku, getStock(sku) + n); restored += n; }
+    });
+    return restored;
+  }
   function untrackStock(sku) {
     writeInventory(readInventory().filter(x => x.id !== sku));
     notify('inventory', 'del', sku);
@@ -595,6 +648,7 @@
     purchasesForQuote, purchasedQtyByLine, nextPurchaseNo, quotedNetUnits,
     listCustomers, getCustomer, saveCustomer, deleteCustomer,
     getStock, hasStock, setStock, adjustStock, untrackStock, listInventory, inventoryMap,
+    applyStockForPurchase, revertStockForPurchase,
     onLocalChange, applyRemote, applyRemoteDelete,
     isoToday, isoFrom, displayDate,
     assetUrl, descUrl, toDataURI, buildImageMap, downloadBlob,

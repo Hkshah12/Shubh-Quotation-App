@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v32'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v33'; // bump on every deploy so you can confirm you're on the latest
 
 const State = {
   catalog: [],
@@ -40,7 +40,10 @@ async function init() {
     Cloud.onData(() => {
       if ($('customersModal').classList.contains('open')) renderCustomersList($('custSearch').value);
       if ($('savedModal').classList.contains('open')) renderSaved();
-      if ($('inventoryModal').classList.contains('open')) renderInventory($('invSearch').value);
+      if (document.body.classList.contains('inv-mode')) {
+        renderInvChips();
+        renderInventory($('invSearch').value);
+      }
       renderCatalog(); // reflect synced stock levels on the catalog badges
     });
   }
@@ -321,6 +324,18 @@ function bindUI() {
   $('inventoryList').addEventListener('click', onInventoryClick);
   $('inventoryList').addEventListener('change', onInventoryChange);
   $('invSearch').addEventListener('input', e => renderInventory(e.target.value));
+  $('btnInvClose').addEventListener('click', closeInventory);
+  $('btnInvAdd').addEventListener('click', openInvAdd);
+  $('btnInvExport').addEventListener('click', exportInventory);
+  $('invAddSearch').addEventListener('input', e => renderInvAdd(e.target.value));
+  $('invAddList').addEventListener('change', onInvAddChange);
+  $('invChips').addEventListener('click', e => {
+    const b = e.target.closest('[data-invcat]');
+    if (!b) return;
+    State.invCat = b.dataset.invcat;
+    renderInvChips();
+    renderInventory($('invSearch').value);
+  });
   // Record purchase (delegated: the body is re-rendered each time it opens)
   $('btnSavePurchase').addEventListener('click', savePurchaseFromModal);
   $('purchaseBody').addEventListener('input', updatePurchaseTotal);
@@ -715,7 +730,39 @@ async function savePurchaseFromModal() {
   if (!res.ok) return alert(res.error || 'Could not record that purchase.');
   $('purchaseModal').classList.remove('open');
   renderSaved();
-  alert(`Purchase ${res.purchaseNo} recorded — ${res.lines} line${res.lines > 1 ? 's' : ''}, ${fmt(res.total)}.`);
+  renderCatalog();                       // stock badges on the cards have moved
+  if (document.body.classList.contains('inv-mode')) {
+    renderInvChips();
+    renderInventory($('invSearch').value);
+  }
+
+  // Say what left the shelf. A silent deduction is how stock quietly drifts
+  // away from reality, and a shortfall is worth knowing about immediately.
+  const applied = res.stockApplied || {};
+  const short = res.stockShort || {};
+  const movedSkus = Object.keys(applied);
+  const shortSkus = Object.keys(short);
+  let note = '';
+  if (movedSkus.length) {
+    const units = movedSkus.reduce((n, k) => n + applied[k], 0);
+    note += `\n\nStock reduced: ${units} unit${units > 1 ? 's' : ''} across ` +
+            `${movedSkus.length} item${movedSkus.length > 1 ? 's' : ''}.`;
+  }
+  if (shortSkus.length) {
+    note += `\n\nNot enough stock for ${shortSkus.length} item` +
+            `${shortSkus.length > 1 ? 's' : ''}:\n` +
+            shortSkus.map(k => `  • ${k} — ${short[k]} short`).join('\n') +
+            `\n\nThe sale is recorded in full; only the stock count was capped at zero.`;
+  }
+  alert(`Purchase ${res.purchaseNo} recorded — ${res.lines} line${res.lines > 1 ? 's' : ''}, ${fmt(res.total)}.` + note);
+}
+
+/* Deleting a purchase puts its stock back; say so, because the shelf count
+   changing without explanation is worse than it not changing at all. */
+function noteStockRestored(res) {
+  const n = res && res.stockRestored;
+  if (!n) return '';
+  return `\n\n${n} unit${n > 1 ? 's' : ''} returned to stock.`;
 }
 
 function deleteSavedQuote(id) {
@@ -797,74 +844,297 @@ function saveCurrentCustomer() {
 }
 
 /* ---------------- Inventory ---------------- */
+/* ---------------- Inventory view ----------------
+   A full view rather than a modal: stock is browsed and counted the same way
+   the catalogue is, so it shows photos, category chips and search, and has
+   room for them. State.invCat mirrors State.category for the catalogue. */
+
 function openInventory() {
+  State.invCat = State.invCat || 'All';
   $('invSearch').value = '';
-  $('inventoryModal').classList.add('open');
+  document.body.classList.add('inv-mode');
+  renderInvChips();
   renderInventory('');
   setTimeout(() => { const el = $('invSearch'); if (el) el.focus(); }, 50);
 }
 
-function invRow(item, qty, tracked, showRemove) {
-  const q = Number(qty) || 0;
-  const cls = !tracked ? 'untracked' : q === 0 ? 'out' : q <= 5 ? 'low' : 'ok';
-  const label = tracked ? (q === 0 ? 'Out of stock' : q + ' in stock') : 'Not tracked';
-  return `<div class="inv-row" data-sku="${esc(item.sku)}">
-    <div class="inv-info">
-      <div class="inv-name">${esc(item.name || item.sku)}</div>
-      <div class="inv-sku">${esc(item.sku)}${item.brand ? ' · ' + esc(item.brand) : ''}</div>
-    </div>
-    <div class="inv-stock">
-      <span class="inv-badge ${cls}">${label}</span>
-      <div class="stepper">
-        <button data-dec="${esc(item.sku)}" title="Decrease">−</button>
-        <input type="number" min="0" value="${q}" data-qty="${esc(item.sku)}"/>
-        <button data-inc="${esc(item.sku)}" title="Increase">+</button>
-      </div>
-      ${showRemove ? `<button class="inv-remove" data-untrack="${esc(item.sku)}" title="Remove from inventory list">Remove</button>` : ''}
-    </div>
-  </div>`;
+function closeInventory() {
+  document.body.classList.remove('inv-mode');
+  renderCatalog();
+}
+
+/* Only categories that actually have stock tracked — a chip leading to an
+   empty grid is a dead end. */
+function renderInvChips() {
+  const box = $('invChips');
+  if (!box) return;
+  const tracked = CDATA.listInventory();
+  const cats = {};
+  tracked.forEach(r => {
+    const it = State.catalog.find(c => c.sku === r.sku);
+    const c = (it && it.category) || 'Other';
+    cats[c] = (cats[c] || 0) + 1;
+  });
+  const names = Object.keys(cats).sort();
+  box.innerHTML = [`<button class="chip ${State.invCat === 'All' ? 'active' : ''}" data-invcat="All">All (${tracked.length})</button>`]
+    .concat(names.map(c =>
+      `<button class="chip ${State.invCat === c ? 'active' : ''}" data-invcat="${esc(c)}">${esc(c)} (${cats[c]})</button>`))
+    .join('');
+}
+
+function invStatsHTML(rows) {
+  let out = 0, low = 0, units = 0, value = 0;
+  rows.forEach(r => {
+    const n = Number(r.qty) || 0;
+    units += n;
+    if (n === 0) out++; else if (n <= 5) low++;
+    const it = State.catalog.find(c => c.sku === r.sku);
+    value += n * ((it && Number(it.price)) || 0);
+  });
+  const stat = (label, val, cls) =>
+    `<div class="inv-stat ${cls || ''}"><span class="isv">${val}</span><span class="isl">${label}</span></div>`;
+  return stat('items tracked', rows.length)
+       + stat('units on hand', units.toLocaleString('en-IN'))
+       + stat('out of stock', out, out ? 'bad' : '')
+       + stat('low (5 or fewer)', low, low ? 'warn' : '')
+       + stat('stock value at list', fmt(value));
 }
 
 function renderInventory(query) {
   const box = $('inventoryList');
   if (!box) return;
   const q = (query || '').toLowerCase().trim();
-  const invMap = CDATA.inventoryMap();
   const tracked = CDATA.listInventory();
 
-  let out = 0, low = 0;
-  tracked.forEach(r => { const n = Number(r.qty) || 0; if (n === 0) out++; else if (n <= 5) low++; });
-  const summary = `<div class="inv-summary">${tracked.length} item${tracked.length !== 1 ? 's' : ''} tracked${out ? ` · <b class="inv-out">${out} out of stock</b>` : ''}${low ? ` · <b class="inv-low">${low} low</b>` : ''}</div>`;
+  const statsBox = $('invStats');
+  if (statsBox) statsBox.innerHTML = invStatsHTML(tracked);
 
-  if (q) {
-    const matches = State.catalog.filter(i => [i.name, i.sku, i.brand, i.category].join(' ').toLowerCase().includes(q)).slice(0, 60);
-    if (!matches.length) { box.innerHTML = summary + `<p style="color:var(--sub)">No products match your search.</p>`; return; }
-    box.innerHTML = summary + `<div class="inv-hint">Set a quantity to add an item to your inventory list.</div>` +
-      matches.map(i => invRow(i, invMap[i.sku], (i.sku in invMap))).join('');
-  } else {
-    if (!tracked.length) {
-      box.innerHTML = summary + `<p style="color:var(--sub)">No stock recorded yet. Search a product above and set its quantity to start your inventory list.</p>`;
-      return;
-    }
-    box.innerHTML = summary + tracked.map(r => {
-      const it = State.catalog.find(c => c.sku === r.sku) || { name: r.sku, sku: r.sku, brand: '' };
-      return invRow(it, r.qty, true, true);
-    }).join('');
-  }
-}
-
-function onInventoryClick(e) {
-  const inc = e.target.closest('[data-inc]'); if (inc) { CDATA.adjustStock(inc.dataset.inc, 1); afterInventoryChange(); return; }
-  const dec = e.target.closest('[data-dec]'); if (dec) { CDATA.adjustStock(dec.dataset.dec, -1); afterInventoryChange(); return; }
-  const rm = e.target.closest('[data-untrack]'); if (rm) {
-    if (confirm('Remove this item from the inventory list?')) { CDATA.untrackStock(rm.dataset.untrack); afterInventoryChange(); }
+  if (!tracked.length) {
+    box.innerHTML = `<div class="empty" style="grid-column:1/-1">
+      <div>No stock recorded yet. Use <b>+ Add items</b> to pick products from the catalogue.</div></div>`;
     return;
   }
+
+  let rows = tracked.map(r => {
+    const it = State.catalog.find(c => c.sku === r.sku)
+            || { name: r.sku, sku: r.sku, brand: '', category: 'Other', image: '', price: 0 };
+    return { rec: r, item: it };
+  });
+
+  if (State.invCat && State.invCat !== 'All') {
+    rows = rows.filter(x => (x.item.category || 'Other') === State.invCat);
+  }
+  if (q) {
+    rows = rows.filter(x => [x.item.name, x.item.sku, x.item.brand, x.item.category]
+      .join(' ').toLowerCase().includes(q));
+  }
+
+  if (!rows.length) {
+    box.innerHTML = `<div class="empty" style="grid-column:1/-1"><div>No tracked stock matches that.</div></div>`;
+    return;
+  }
+
+  box.innerHTML = rows.map(x => invCard(x.item, x.rec.qty)).join('');
 }
-function onInventoryChange(e) {
-  const qt = e.target.closest('[data-qty]'); if (qt) { CDATA.setStock(qt.dataset.qty, qt.value); afterInventoryChange(); }
+
+/* Same shape as a catalogue card, so the two views read as one product list.
+   The stepper and the remove control replace the Add button. */
+function invCard(item, qty) {
+  const q = Number(qty) || 0;
+  const cls = q === 0 ? 'out' : q <= 5 ? 'low' : 'ok';
+  const label = q === 0 ? 'Out of stock' : q + ' in stock';
+  const thumb = item.image
+    ? `<img src="${imgURL(item.image)}" alt="${esc(item.name)}" loading="lazy" onerror="imgFail(this)"/>`
+    : NOIMG;
+  return `
+  <div class="card inv-card ${cls}" data-sku="${esc(item.sku)}">
+    <div class="thumb">${thumb}</div>
+    <div class="body">
+      <div class="name" title="${esc(item.name)}">${esc(item.name)}</div>
+      <div class="meta">${esc(item.brand || item.category || '')}</div>
+      <div class="sku">${esc(item.sku)}</div>
+      <div class="card-stock ${cls}">${label}</div>
+    </div>
+    <div class="inv-card-foot">
+      <div class="stepper">
+        <button data-dec="${esc(item.sku)}" title="Decrease">−</button>
+        <input type="number" min="0" value="${q}" data-qty="${esc(item.sku)}"/>
+        <button data-inc="${esc(item.sku)}" title="Increase">+</button>
+      </div>
+      <button class="inv-remove" data-untrack="${esc(item.sku)}" title="Stop tracking this item">Remove</button>
+    </div>
+  </div>`;
 }
-function afterInventoryChange() { renderInventory($('invSearch').value); renderCatalog(); }
+
+/* ---------------- Inventory export ----------------
+   One printable page: every tracked item, grouped by category, with counts and
+   value. Opened as a blob in a new tab like the quotation PDF, with the same
+   pop-up fallback, so Ctrl+P or "Save as PDF" finishes the job. */
+function exportInventory() {
+  const tracked = CDATA.listInventory();
+  if (!tracked.length) return alert('Nothing is being tracked yet, so there is no stock sheet to export.');
+
+  const s = State.settings;
+  const rows = tracked.map(r => {
+    const it = State.catalog.find(c => c.sku === r.sku)
+            || { name: r.sku, sku: r.sku, brand: '', category: 'Other', price: 0, unit: '' };
+    const qty = Number(r.qty) || 0;
+    const price = Number(it.price) || 0;
+    return { sku: it.sku, name: it.name, brand: it.brand || '', category: it.category || 'Other',
+             unit: it.unit || '', qty, price, value: qty * price };
+  }).sort((a, b) => (a.category || '').localeCompare(b.category || '')
+                 || (a.name || '').localeCompare(b.name || ''));
+
+  const groups = {};
+  rows.forEach(r => { (groups[r.category] = groups[r.category] || []).push(r); });
+
+  const totUnits = rows.reduce((n, r) => n + r.qty, 0);
+  const totValue = rows.reduce((n, r) => n + r.value, 0);
+  const nOut = rows.filter(r => r.qty === 0).length;
+  const nLow = rows.filter(r => r.qty > 0 && r.qty <= 5).length;
+
+  const money = (n) => '\u20b9' + Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+  const today = CDATA.displayDate(CDATA.isoToday(), 'long');
+
+  const body = Object.keys(groups).sort().map(cat => {
+    const g = groups[cat];
+    const sub = g.reduce((n, r) => n + r.value, 0);
+    return `
+      <tr class="cat"><td colspan="6">${esc(cat)} <span>(${g.length})</span></td></tr>
+      ${g.map(r => `
+        <tr class="${r.qty === 0 ? 'out' : r.qty <= 5 ? 'low' : ''}">
+          <td>${esc(r.name)}</td>
+          <td class="mono">${esc(r.sku)}</td>
+          <td>${esc(r.brand)}</td>
+          <td class="c">${esc(r.unit)}</td>
+          <td class="r b">${r.qty}</td>
+          <td class="r">${money(r.value)}</td>
+        </tr>`).join('')}
+      <tr class="sub"><td colspan="5">${esc(cat)} subtotal</td><td class="r">${money(sub)}</td></tr>`;
+  }).join('');
+
+  const html = `<!doctype html><html><head><meta charset="utf-8"/>
+<title>Stock Sheet \u2014 ${esc(s.company || 'Shubh Enterprise')} \u2014 ${esc(today)}</title>
+<style>
+  @page { size: A4; margin: 14mm; }
+  * { box-sizing: border-box; }
+  body { font-family: 'Figtree', Arial, sans-serif; color:#1A1410; margin:0; font-size:11px; }
+  h1 { font-family:'EB Garamond', Georgia, serif; color:#C00000; margin:0 0 2px; font-size:22px; }
+  .sub1 { color:#6b6253; font-size:11px; margin-bottom:10px; }
+  .head { border-bottom:2px solid #C00000; padding-bottom:8px; margin-bottom:10px; }
+  .stats { display:flex; gap:18px; flex-wrap:wrap; margin:0 0 12px; }
+  .stat { border:1px solid #E7DFCB; border-radius:6px; padding:6px 12px; background:#FFFCF0; }
+  .stat b { display:block; font-size:15px; color:#C00000; font-family:'EB Garamond',Georgia,serif; }
+  .stat span { font-size:9.5px; color:#6b6253; text-transform:uppercase; letter-spacing:.04em; }
+  table { width:100%; border-collapse:collapse; }
+  th { background:#C00000; color:#fff; text-align:left; padding:5px 7px; font-size:10px;
+       text-transform:uppercase; letter-spacing:.04em; }
+  td { padding:4px 7px; border-bottom:1px solid #EFE8D8; vertical-align:top; }
+  tr.cat td { background:#F5EFE0; font-weight:800; padding-top:7px; font-size:11.5px; }
+  tr.cat span { font-weight:500; color:#6b6253; }
+  tr.sub td { font-weight:700; background:#FCFAF3; border-bottom:1.5px solid #E7DFCB; }
+  tr.out td { background:#FDECEA; }
+  tr.low td { background:#FFF6E5; }
+  .r { text-align:right; } .c { text-align:center; } .b { font-weight:800; }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size:10px; }
+  tfoot td { font-weight:800; border-top:2px solid #C00000; font-size:12px; padding-top:7px; }
+  .foot { margin-top:12px; color:#6b6253; font-size:9.5px; }
+  @media print { .noprint { display:none; } tr { page-break-inside: avoid; } }
+</style></head><body>
+  <div class="head">
+    <h1>${esc(s.company || 'Shubh Enterprise')}</h1>
+    <div class="sub1">Stock Sheet \u00b7 ${esc(today)}</div>
+  </div>
+  <div class="stats">
+    <div class="stat"><b>${rows.length}</b><span>items tracked</span></div>
+    <div class="stat"><b>${totUnits.toLocaleString('en-IN')}</b><span>units on hand</span></div>
+    <div class="stat"><b>${nOut}</b><span>out of stock</span></div>
+    <div class="stat"><b>${nLow}</b><span>low</span></div>
+    <div class="stat"><b>${money(totValue)}</b><span>value at list price</span></div>
+  </div>
+  <table>
+    <thead><tr>
+      <th>Product</th><th>SKU</th><th>Brand</th><th style="text-align:center">Pack Size</th>
+      <th style="text-align:right">Qty</th><th style="text-align:right">Value</th>
+    </tr></thead>
+    <tbody>${body}</tbody>
+    <tfoot><tr><td colspan="4">Total</td><td class="r">${totUnits.toLocaleString('en-IN')}</td>
+      <td class="r">${money(totValue)}</td></tr></tfoot>
+  </table>
+  <p class="foot">Value is counted at catalogue list price, not at cost.</p>
+  <p class="noprint" style="margin-top:14px;color:#6b6253;font-size:11px;">
+    Press Ctrl&nbsp;+&nbsp;P (or Cmd&nbsp;+&nbsp;P) to print, or save as PDF.</p>
+</body></html>`;
+
+  const blob = new Blob([html], { type: 'text/html' });
+  const url = URL.createObjectURL(blob);
+  const win = window.open(url, '_blank');
+  if (!win) {
+    // Pop-up blocked: download it instead of doing nothing.
+    CDATA.downloadBlob(html, 'Stock Sheet - ' + CDATA.isoToday() + '.html', 'text/html');
+  }
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+/* ---------------- Add items to inventory ---------------- */
+function openInvAdd() {
+  $('invAddSearch').value = '';
+  $('invAddModal').classList.add('open');
+  renderInvAdd('');
+  setTimeout(() => { const el = $('invAddSearch'); if (el) el.focus(); }, 50);
+}
+
+function renderInvAdd(query) {
+  const box = $('invAddList');
+  if (!box) return;
+  const q = (query || '').toLowerCase().trim();
+  const invMap = CDATA.inventoryMap();
+  if (!q) {
+    box.innerHTML = `<p style="color:var(--sub)">Search the catalogue to find products to track.</p>`;
+    return;
+  }
+  const matches = State.catalog
+    .filter(i => [i.name, i.sku, i.brand, i.category].join(' ').toLowerCase().includes(q))
+    .slice(0, 60);
+  if (!matches.length) {
+    box.innerHTML = `<p style="color:var(--sub)">No products match that.</p>`;
+    return;
+  }
+  box.innerHTML = `<div class="inv-hint">Set a quantity to start tracking an item.</div>` +
+    matches.map(i => {
+      const isTracked = i.sku in invMap;
+      return `<div class="inv-row">
+        <div class="inv-info">
+          <div class="inv-name">${esc(i.name)}</div>
+          <div class="inv-sku">${esc(i.sku)}${i.brand ? ' \u00b7 ' + esc(i.brand) : ''}</div>
+        </div>
+        <div class="inv-stock">
+          ${isTracked ? `<span class="inv-badge ok">tracked</span>` : ''}
+          <input type="number" min="0" placeholder="0" value="${isTracked ? invMap[i.sku] : ''}"
+                 data-addqty="${esc(i.sku)}" style="width:84px"/>
+        </div>
+      </div>`;
+    }).join('');
+}
+
+function onInvAddChange(e) {
+  const el = e.target.closest('[data-addqty]');
+  if (!el) return;
+  const sku = el.dataset.addqty;
+  const v = String(el.value).trim();
+  // Clearing the box stops tracking; a number (including 0) starts it. Zero is
+  // a real answer — "we stock this and have none" is not the same as untracked.
+  if (v === '') CDATA.untrackStock(sku); else CDATA.setStock(sku, v);
+  renderInvChips();
+  renderInventory($('invSearch').value);
+  renderCatalog();
+}
+
+function afterInventoryChange() {
+  renderInvChips();
+  renderInventory($('invSearch').value);
+  renderCatalog();
+}
 
 /* ---------------- Cloud sync UI ---------------- */
 function updateSyncUI() {
