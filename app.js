@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v38'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v39'; // bump on every deploy so you can confirm you're on the latest
 
 const State = {
   catalog: [],
@@ -332,9 +332,10 @@ function bindUI() {
   $('btnDashClose').addEventListener('click', closeDashboard);
   $('dashRange').addEventListener('click', onDashRangeClick);
   // Delegated on the body, which survives every re-render of the chart.
-  $('dashboardBody').addEventListener('pointermove', onDashChartMove);
-  $('dashboardBody').addEventListener('pointerleave', onDashChartLeave, true);
-  $('dashboardBody').addEventListener('pointerdown', onDashChartDown);
+  $('dashboardBody').addEventListener('pointermove', onDashMove);
+  $('dashboardBody').addEventListener('pointerleave', onDashLeave, true);
+  $('dashboardBody').addEventListener('click', onDashBodyClick);
+  $('dashboardBody').addEventListener('input', onDashInput);
   // Payments
   $('btnPayments').addEventListener('click', openPayments);
   $('btnPayClose').addEventListener('click', closePayments);
@@ -1114,19 +1115,17 @@ function setView(name) {
 }
 
 /* ---------------- Dashboard ----------------
-   The trading numbers, computed in the browser from the same recorded sales
-   Shubh Pulse reads out of Firestore. The formulas below deliberately mirror
-   engine.py line for line - two places showing the same figure differently is
-   worse than only showing it once.
+   A bento grid of small, single-purpose cards. Every number is computed from
+   recorded sales, inventory and payments - the same data Shubh Pulse reads -
+   and the formulas mirror engine.py, because two places showing the same
+   figure differently is worse than showing it once.
 
-   In particular, margin is measured against the revenue whose cost we actually
-   know (costedNet), never against all revenue: a line with no cost entered is
-   left out of profit entirely rather than counted as free stock.
+   Margin is measured against costedNet, the revenue whose cost we actually
+   know, so a line with no cost entered is left out of profit rather than
+   counted as free stock.
 
-   Interaction follows the fluid-interface rules: the chart responds on
-   pointer-down and tracks continuously on move rather than waiting for a
-   click, a month opens into its days along the same path it closes on, and
-   every transition is short, interruptible and skipped under reduced motion. */
+   Two series only, and both come from the existing palette: brand red for
+   money in, gold for the second measure. No new colours were invented. */
 
 const DASH_RANGES = [
   { key: '7',   label: '7 days' },
@@ -1136,380 +1135,594 @@ const DASH_RANGES = [
   { key: 'all', label: 'All time' },
 ];
 
-const CHART_W = 760, CHART_H = 210;
-const CLIENTS_COLLAPSED = 6;
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+                     'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const C_RED = '#C00000', C_GOLD = '#B8892B';
+
+function monthLabel(ym) {
+  const [y, m] = String(ym).split('-');
+  return (MONTH_NAMES[Number(m) - 1] || ym) + ' ' + String(y).slice(2);
+}
+function isoOf(d) {
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')
+       + '-' + String(d.getDate()).padStart(2, '0');
+}
 
 function openDashboard() {
   State.dashRange = State.dashRange || '90';
+  if (!State.dashCal) {
+    const t = new Date();
+    State.dashCal = t.getFullYear() + '-' + String(t.getMonth() + 1).padStart(2, '0');
+  }
   setView('dashboard');
 }
-
-function closeDashboard() {
-  State.dashMonth = null;
-  setView('catalog');
-}
+function closeDashboard() { State.dashDay = null; setView('catalog'); }
 
 function dashCutoff(key) {
   if (key === 'all') return '0000-01-01';
   const d = new Date();
   d.setDate(d.getDate() - Number(key));
-  // Local date parts, not toISOString(): that converts to UTC, and at half
-  // past midnight in IST it reports yesterday, shifting the window by a day.
-  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')
-       + '-' + String(d.getDate()).padStart(2, '0');
+  // Local parts, not toISOString(): that converts to UTC and at half past
+  // midnight in IST reports yesterday, shifting the window by a day.
+  return isoOf(d);
 }
 
-const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-                     'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-function monthLabel(ym) {
-  const [y, m] = String(ym).split('-');
-  return (MONTH_NAMES[Number(m) - 1] || ym) + ' ' + String(y).slice(2);
-}
-
-function dashSales(range) {
-  const cutoff = dashCutoff(range);
-  return CDATA.listPurchases()
-    .filter(p => p.status !== 'cancelled' && (p.date_iso || '') >= cutoff);
-}
-
+/* ---------- the numbers ---------- */
 function computeDashboard(range) {
-  const sales = dashSales(range);
+  const cutoff = dashCutoff(range);
+  const q = (State.dashClient || '').trim().toLowerCase();
+  const live = CDATA.listPurchases().filter(p => p.status !== 'cancelled');
+  const inWindow = live.filter(p => (p.date_iso || '') >= cutoff);
+  const sales = q
+    ? inWindow.filter(p => ((p.customer && p.customer.name) || '').toLowerCase().includes(q))
+    : inWindow;
 
-  let netRevenue = 0, costedNet = 0, cogs = 0, gst = 0, uncostedLines = 0;
-  const byClient = {}, bySku = {}, byMonth = {};
+  // The window immediately before this one, for the change arrows.
+  let prior = [];
+  if (range !== 'all') {
+    const n = Number(range);
+    const start = new Date(); start.setDate(start.getDate() - n * 2);
+    const end = new Date();   end.setDate(end.getDate() - n);
+    const a = isoOf(start), b = isoOf(end);
+    prior = live.filter(p => (p.date_iso || '') >= a && (p.date_iso || '') < b)
+                .filter(p => !q || ((p.customer && p.customer.name) || '').toLowerCase().includes(q));
+  }
 
-  sales.forEach(p => {
-    (p.items || []).forEach(l => {
+  const roll = (list) => {
+    let net = 0, costedNet = 0, cogs = 0, gst = 0, uncosted = 0;
+    list.forEach(p => (p.items || []).forEach(l => {
       const qty = Number(l.qty) || 0;
-      const net = (Number(l.unit_price_net) || 0) * qty;
-      netRevenue += net;
+      const v = (Number(l.unit_price_net) || 0) * qty;
+      net += v;
       if (l.unit_cost !== null && l.unit_cost !== undefined) {
-        costedNet += net;
-        cogs += (Number(l.unit_cost) || 0) * qty;
-      } else {
-        uncostedLines++;
-      }
-      const sku = l.sku || '-';
-      const s = bySku[sku] || (bySku[sku] = { sku, name: l.name || sku, qty: 0, revenue: 0 });
-      s.qty += qty; s.revenue += net;
-    });
-    gst += Number(p.gst_total) || 0;
+        costedNet += v; cogs += (Number(l.unit_cost) || 0) * qty;
+      } else uncosted++;
+      gst += 0;
+    }));
+    list.forEach(p => { gst += Number(p.gst_total) || 0; });
+    return { net, costedNet, cogs, gst, uncosted, profit: costedNet - cogs };
+  };
 
+  const now = roll(sales), was = roll(prior);
+  const pct = (a, b) => (b > 0 ? ((a - b) / b) * 100 : null);
+
+  const byClient = {}, bySku = {}, byCat = {}, byMonth = {}, byDow = [0,0,0,0,0,0,0], byDowN = [0,0,0,0,0,0,0];
+  const byDay = {};
+  sales.forEach(p => {
     const client = ((p.customer && p.customer.name) || '-').trim() || '-';
     const c = byClient[client] || (byClient[client] = { client, revenue: 0, orders: 0 });
-    c.revenue += Number(p.net_total) || 0;
-    c.orders++;
+    c.revenue += Number(p.net_total) || 0; c.orders++;
 
     const m = (p.date_iso || '').slice(0, 7);
-    if (m) byMonth[m] = (byMonth[m] || 0) + (Number(p.net_total) || 0);
+    if (m) {
+      const mm = byMonth[m] || (byMonth[m] = { key: m, label: monthLabel(m), value: 0, paid: 0, due: 0 });
+      mm.value += Number(p.net_total) || 0;
+      const paid = CDATA.paidTotal(p);
+      mm.paid += Math.min(paid, Number(p.total_amount) || 0);
+      mm.due += Math.max(0, CDATA.outstandingOf(p));
+    }
+    if (p.date_iso) {
+      byDay[p.date_iso] = (byDay[p.date_iso] || 0) + (Number(p.net_total) || 0);
+      const wd = new Date(p.date_iso + 'T00:00:00').getDay();
+      byDow[wd] += Number(p.net_total) || 0; byDowN[wd]++;
+    }
+
+    (p.items || []).forEach(l => {
+      const v = (Number(l.unit_price_net) || 0) * (Number(l.qty) || 0);
+      const sku = l.sku || '-';
+      const s = bySku[sku] || (bySku[sku] = { sku, name: l.name || sku, qty: 0, revenue: 0 });
+      s.qty += Number(l.qty) || 0; s.revenue += v;
+      const it = State.catalog.find(x => x.sku === sku);
+      const cat = (it && it.category) || 'Other';
+      byCat[cat] = (byCat[cat] || 0) + v;
+    });
   });
 
-  const grossProfit = costedNet - cogs;
-  const marginPct = costedNet > 0 ? (grossProfit / costedNet) * 100 : null;
-  const coveragePct = netRevenue > 0 ? (costedNet / netRevenue) * 100 : 100;
-
+  // Money owed is a standing position, not a windowed one.
   const owing = CDATA.listReceivables();
   const today = CDATA.isoToday();
   const outstanding = owing.reduce((n, p) => n + CDATA.outstandingOf(p), 0);
   const overdue = owing.filter(p => CDATA.isPaymentOverdue(p, today));
   const overdueAmt = overdue.reduce((n, p) => n + CDATA.outstandingOf(p), 0);
 
+  const billed = sales.reduce((n, p) => n + (Number(p.total_amount) || 0), 0);
+  const collected = sales.reduce((n, p) => n + Math.min(CDATA.paidTotal(p), Number(p.total_amount) || 0), 0);
+
   const invMap = CDATA.inventoryMap();
-  let stockValue = 0, stockUnits = 0;
+  let stockValue = 0, stockUnits = 0, inStock = 0, lowStock = 0, outStock = 0;
   Object.keys(invMap).forEach(sku => {
+    const n = invMap[sku];
     const it = State.catalog.find(c => c.sku === sku);
-    stockUnits += invMap[sku];
-    stockValue += invMap[sku] * ((it && Number(it.price)) || 0);
+    stockUnits += n; stockValue += n * ((it && Number(it.price)) || 0);
+    if (n === 0) outStock++; else if (n <= 5) lowStock++; else inStock++;
   });
 
+  const months = Object.keys(byMonth).sort().map(k => byMonth[k]);
+
   return {
-    orders: sales.length, netRevenue, grossRevenue: netRevenue + gst, gst,
-    cogs, costedNet, grossProfit, marginPct, coveragePct, uncostedLines,
+    orders: sales.length, allOrders: inWindow.length,
+    net: now.net, profit: now.profit, costedNet: now.costedNet, cogs: now.cogs,
+    gst: now.gst, uncosted: now.uncosted,
+    marginPct: now.costedNet > 0 ? (now.profit / now.costedNet) * 100 : null,
+    coveragePct: now.net > 0 ? (now.costedNet / now.net) * 100 : 100,
+    netChange: pct(now.net, was.net), profitChange: pct(now.profit, was.profit),
+    priorNet: was.net,
     outstanding, overdueAmt, overdueCount: overdue.length,
-    stockValue, stockUnits,
-    clients: Object.values(byClient).sort((x, y) => y.revenue - x.revenue),
-    topSkus: Object.values(bySku).sort((x, y) => y.revenue - x.revenue).slice(0, 8),
-    months: Object.keys(byMonth).sort().map(m => ({
-      key: m, label: monthLabel(m), value: byMonth[m],
-    })),
+    billed, collected,
+    collectionPct: billed > 0 ? (collected / billed) * 100 : null,
+    stockValue, stockUnits, inStock, lowStock, outStock,
+    clients: Object.values(byClient).sort((a, b) => b.revenue - a.revenue),
+    skus: Object.values(bySku).sort((a, b) => b.revenue - a.revenue),
+    cats: Object.entries(byCat).map(([name, value]) => ({ name, value }))
+             .sort((a, b) => b.value - a.value),
+    months, byDay, byDow, byDowN,
   };
 }
 
-/* Every day of the chosen month, including the ones with no sales: gaps in a
-   calendar are information, and a chart that silently skips them misreads as a
-   quiet month rather than an empty Sunday. */
-function computeDaily(ym) {
-  const sales = CDATA.listPurchases()
-    .filter(p => p.status !== 'cancelled' && (p.date_iso || '').slice(0, 7) === ym);
-  const byDay = {};
-  sales.forEach(p => {
-    byDay[p.date_iso] = (byDay[p.date_iso] || 0) + (Number(p.net_total) || 0);
-  });
-  const [y, m] = ym.split('-').map(Number);
-  const days = new Date(y, m, 0).getDate();
-  const out = [];
-  for (let d = 1; d <= days; d++) {
-    const iso = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-    out.push({ key: iso, label: String(d), value: byDay[iso] || 0 });
-  }
-  return { points: out, total: out.reduce((n, p) => n + p.value, 0), orders: sales.length };
+function computeDaySales(iso) {
+  const q = (State.dashClient || '').trim().toLowerCase();
+  return CDATA.listPurchases().filter(p =>
+    p.status !== 'cancelled' && p.date_iso === iso &&
+    (!q || ((p.customer && p.customer.name) || '').toLowerCase().includes(q)));
 }
 
-/* A bar chart as inline SVG. No chart library: nothing to fetch from a CDN, so
-   it works offline in the desktop build and needs no change to the content
-   security policy.
+/* ---------- small SVG builders ----------
+   Inline SVG throughout: no chart library to fetch, so the dashboard works
+   offline in the desktop build and needs no change to the security policy. */
 
-   Each bar sits under a full-height transparent hit rect, and the rects tile
-   the whole plot, so the pointer is never between two targets and the readout
-   never flickers as it crosses a gap. */
-function dashChart(points, opts) {
+function svgDonut(pct, color, label, sub) {
+  const r = 52, c = 2 * Math.PI * r, p = Math.max(0, Math.min(100, pct || 0));
+  const dash = (p / 100) * c;
+  return `<svg viewBox="0 0 140 140" class="donut" role="img" aria-label="${esc(label + ' ' + p.toFixed(0) + '%')}">
+    <circle cx="70" cy="70" r="${r}" fill="none" stroke="var(--muted)" stroke-width="15"/>
+    <circle class="donut-arc" cx="70" cy="70" r="${r}" fill="none" stroke="${color}" stroke-width="15"
+            stroke-linecap="round" stroke-dasharray="${dash.toFixed(1)} ${(c - dash).toFixed(1)}"
+            transform="rotate(-90 70 70)"/>
+    <text x="70" y="68" text-anchor="middle" class="donut-v">${p.toFixed(0)}%</text>
+    <text x="70" y="86" text-anchor="middle" class="donut-l">${esc(sub || '')}</text>
+  </svg>`;
+}
+
+function svgSplitDonut(a, b, labelA, labelB) {
+  const total = a + b, r = 52, c = 2 * Math.PI * r;
+  const pa = total > 0 ? a / total : 0;
+  const da = pa * c;
+  return `<svg viewBox="0 0 140 140" class="donut" role="img"
+       aria-label="${esc(labelA)} ${(pa * 100).toFixed(0)}%, ${esc(labelB)} ${((1 - pa) * 100).toFixed(0)}%">
+    <circle cx="70" cy="70" r="${r}" fill="none" stroke="${C_GOLD}" stroke-width="18"/>
+    <circle class="donut-arc" cx="70" cy="70" r="${r}" fill="none" stroke="${C_RED}" stroke-width="18"
+            stroke-dasharray="${da.toFixed(1)} ${(c - da).toFixed(1)}" transform="rotate(-90 70 70)"/>
+    <text x="70" y="66" text-anchor="middle" class="donut-v">${(pa * 100).toFixed(0)}%</text>
+    <text x="70" y="84" text-anchor="middle" class="donut-l">${esc(labelA)}</text>
+  </svg>`;
+}
+
+/* A two-series line chart with a shared crosshair readout. */
+function svgLines(points, opts) {
   const o = opts || {};
+  const W = 560, H = 190, padL = 6, padR = 6, padB = 24, padT = 12;
   if (!points.length) return '<p class="dash-none">No sales in this period.</p>';
-  const padX = 10, padB = 24, padT = 10;
-  const max = Math.max(...points.map(p => p.value), 1);
+  const max = Math.max(1, ...points.map(p => Math.max(p.a || 0, p.b || 0)));
   const n = points.length;
+  const stepX = n > 1 ? (W - padL - padR) / (n - 1) : 0;
+  const X = i => padL + stepX * i;
+  const Y = v => H - padB - ((v || 0) / max) * (H - padT - padB);
 
-  /* A finger is about 9mm across, so a 31-day month squeezed into a phone
-     gives roughly 11px per bar - not a target anyone can hit. Give every bar a
-     usable minimum and let the chart scroll sideways instead of shrinking
-     below it. On a wide screen nothing changes: the chart still fits. */
-  const minSlot = matchMedia('(pointer: coarse)').matches ? 40 : 18;
-  const W = Math.max(CHART_W, n * minSlot + padX * 2);
-  const slot = (W - padX * 2) / n;
-  const bw = Math.max(3, Math.min(44, slot * 0.6));
-  const plotH = CHART_H - padT - padB;
+  const path = key => points.map((p, i) => `${i ? 'L' : 'M'}${X(i).toFixed(1)},${Y(p[key]).toFixed(1)}`).join('');
+  const area = key => `${path(key)}L${X(n - 1).toFixed(1)},${H - padB}L${X(0).toFixed(1)},${H - padB}Z`;
+  const dots = key => points.map((p, i) =>
+    `<circle class="pt" data-s="${key}" cx="${X(i).toFixed(1)}" cy="${Y(p[key]).toFixed(1)}" r="3.5"/>`).join('');
+  const hits = points.map((p, i) =>
+    `<rect class="hit" data-i="${i}" x="${(X(i) - stepX / 2).toFixed(1)}" y="${padT}"
+       width="${(stepX || W).toFixed(1)}" height="${(H - padT - padB + padB).toFixed(1)}"/>`).join('');
+  const labels = points.map((p, i) => (n <= 12 || i % Math.ceil(n / 8) === 0)
+    ? `<text x="${X(i).toFixed(1)}" y="${H - 7}" text-anchor="middle" class="ax">${esc(p.label)}</text>` : '').join('');
 
-  // Only label what will not collide; the readout carries the rest.
-  const every = Math.ceil(n / Math.max(1, Math.floor((W - padX * 2) / 44)));
+  return `<div class="chart-wrap" data-chart="lines">
+    <svg viewBox="0 0 ${W} ${H}" class="flex-svg" preserveAspectRatio="none" role="img"
+         aria-label="${esc(o.aria || 'Revenue and profit by month')}">
+      <defs>
+        <linearGradient id="gRed" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${C_RED}" stop-opacity=".22"/>
+          <stop offset="100%" stop-color="${C_RED}" stop-opacity="0"/>
+        </linearGradient>
+      </defs>
+      <path d="${area('a')}" fill="url(#gRed)"/>
+      <path d="${path('b')}" fill="none" stroke="${C_GOLD}" stroke-width="2.5"
+            stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+      <path d="${path('a')}" fill="none" stroke="${C_RED}" stroke-width="2.5"
+            stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+      <g class="pts b">${dots('b')}</g>
+      <g class="pts a">${dots('a')}</g>
+      ${labels}
+      <line class="cross" x1="0" y1="${padT}" x2="0" y2="${H - padB}" stroke="var(--border-strong)"
+            stroke-dasharray="3 3" vector-effect="non-scaling-stroke" style="display:none"/>
+      ${hits}
+    </svg>
+    <div class="chart-tip" hidden><b></b><span></span></div>
+  </div>`;
+}
 
-  const body = points.map((p, i) => {
-    const h = p.value > 0 ? Math.max(2, (p.value / max) * plotH) : 0;
-    const x = padX + slot * i + (slot - bw) / 2;
-    const y = CHART_H - padB - h;
-    const showLabel = i % every === 0 || n <= 14;
-    return `<g class="bar" data-i="${i}">
-      ${h ? `<rect class="bar-fill" x="${x.toFixed(1)}" y="${y.toFixed(1)}"
-            width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3"
-            style="--d:${(i * 14)}ms"/>` : ''}
-      ${showLabel ? `<text class="bar-label" x="${(x + bw / 2).toFixed(1)}" y="${CHART_H - 8}"
-            text-anchor="middle">${esc(p.label)}</text>` : ''}
-      <rect class="bar-hit" x="${(padX + slot * i).toFixed(1)}" y="${padT}"
-            width="${slot.toFixed(1)}" height="${(plotH + padB - padT).toFixed(1)}"
-            data-i="${i}"/>
-    </g>`;
-  }).join('');
+/* Horizontal stacked bars: paid against still owed, per month. */
+function svgStack(months) {
+  if (!months.length) return '<p class="dash-none">Nothing yet.</p>';
+  const rows = months.slice(-5).reverse();
+  const max = Math.max(1, ...rows.map(m => m.paid + m.due));
+  return `<div class="stack-rows">${rows.map((m, i) => {
+    const w1 = (m.paid / max) * 100, w2 = (m.due / max) * 100;
+    return `<div class="stack-row" data-tip="${esc(m.label)}: ${esc(fmt(m.paid))} collected, ${esc(fmt(m.due))} owed">
+      <span class="sr-label">${esc(m.label)}</span>
+      <span class="sr-track">
+        <i class="sr-a" style="width:${w1.toFixed(1)}%;--d:${i * 50}ms"></i>
+        <i class="sr-b" style="width:${w2.toFixed(1)}%;--d:${i * 50 + 60}ms"></i>
+      </span>
+    </div>`;
+  }).join('')}</div>`;
+}
 
-  const wide = W > CHART_W;
-  return `<div class="chart-scroll${wide ? ' is-wide' : ''}">
-    <div class="chart-wrap" ${o.drill ? 'data-drill="1"' : ''} style="${wide ? 'width:' + W + 'px' : ''}">
-      <svg viewBox="0 0 ${W} ${CHART_H}" class="dash-svg" role="img"
-           aria-label="${esc(o.aria || 'Net revenue')}" preserveAspectRatio="none">
-        <line x1="${padX}" y1="${CHART_H - padB}" x2="${W - padX}" y2="${CHART_H - padB}"
-              stroke="var(--border)" vector-effect="non-scaling-stroke"/>
-        ${body}
-      </svg>
-      <div class="chart-tip" hidden><b></b><span></span></div>
+/* Grouped vertical bars by weekday - which days actually sell. */
+function svgDow(byDow, byDowN) {
+  const max = Math.max(1, ...byDow);
+  const W = 300, H = 140, padB = 20, padT = 8;
+  const slot = W / 7, bw = Math.min(26, slot * 0.5);
+  return `<div class="chart-wrap" data-chart="dow">
+    <svg viewBox="0 0 ${W} ${H}" class="flex-svg" preserveAspectRatio="none" role="img"
+         aria-label="Revenue by day of week">
+      ${byDow.map((v, i) => {
+        const h = v > 0 ? Math.max(2, (v / max) * (H - padT - padB)) : 0;
+        const x = slot * i + (slot - bw) / 2;
+        return `<g class="bar" data-i="${i}">
+          ${h ? `<rect class="bar-fill" x="${x.toFixed(1)}" y="${(H - padB - h).toFixed(1)}"
+                 width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" style="--d:${i * 40}ms"/>` : ''}
+          <text x="${(x + bw / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" class="ax">${DOW[i]}</text>
+          <rect class="hit" data-i="${i}" x="${(slot * i).toFixed(1)}" y="${padT}"
+                width="${slot.toFixed(1)}" height="${(H - padT - padB).toFixed(1)}"/>
+        </g>`;
+      }).join('')}
+    </svg>
+    <div class="chart-tip" hidden><b></b><span></span></div>
+  </div>`;
+}
+
+/* A month of sales as a calendar, shaded by how much each day took. */
+function calendarHTML(ym, byDay) {
+  const [y, m] = ym.split('-').map(Number);
+  const first = new Date(y, m - 1, 1);
+  const days = new Date(y, m, 0).getDate();
+  const lead = first.getDay();
+  const vals = [];
+  for (let d = 1; d <= days; d++) vals.push(byDay[`${y}-${String(m).padStart(2,'0')}-${String(d).padStart(2,'0')}`] || 0);
+  const max = Math.max(1, ...vals);
+  const today = CDATA.isoToday();
+
+  let cells = '';
+  for (let i = 0; i < lead; i++) cells += '<span class="cal-cell empty"></span>';
+  for (let d = 1; d <= days; d++) {
+    const iso = `${y}-${String(m).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
+    const v = byDay[iso] || 0;
+    const lvl = v === 0 ? 0 : Math.min(4, Math.ceil((v / max) * 4));
+    const sel = State.dashDay === iso ? ' sel' : '';
+    cells += `<button class="cal-cell lv${lvl}${sel}${iso === today ? ' today' : ''}"
+      data-day="${iso}" ${v ? `title="${esc(CDATA.displayDate(iso) || iso)} — ${esc(fmt(v))}"` : ''}>${d}</button>`;
+  }
+  return `<div class="cal">
+    <div class="cal-head">
+      <button class="cal-nav" data-cal="-1" title="Previous month">‹</button>
+      <b>${esc(monthLabel(ym))}</b>
+      <button class="cal-nav" data-cal="1" title="Next month">›</button>
+    </div>
+    <div class="cal-grid">
+      ${DOW.map(d => `<span class="cal-dow">${d[0]}</span>`).join('')}
+      ${cells}
     </div>
   </div>`;
 }
 
-/* Continuous tracking: the readout follows the pointer on every move, rather
-   than waiting for a click and reporting only a final state. */
-function onDashChartMove(e) {
-  const wrap = e.target.closest('.chart-wrap');
-  if (!wrap) return;
-  const hit = e.target.closest('[data-i]');
+/* ---------- readouts ---------- */
+function dashTipShow(wrap, title, value) {
   const tip = wrap.querySelector('.chart-tip');
-  if (!hit) { hideChartTip(wrap); return; }
-
-  const i = Number(hit.dataset.i);
-  const pts = State.dashPoints || [];
-  const p = pts[i];
-  if (!p) return;
-
-  wrap.querySelectorAll('.bar').forEach(b => b.classList.toggle('on', Number(b.dataset.i) === i));
-  tip.querySelector('b').textContent = fmt(p.value);
-  tip.querySelector('span').textContent = p.full || p.label;
+  if (!tip) return;
+  tip.querySelector('b').textContent = value;
+  tip.querySelector('span').textContent = title;
   tip.hidden = false;
-
-  // Position against the wrapper, clamped so the readout never leaves the card.
+}
+function dashTipMove(wrap, clientX) {
+  const tip = wrap.querySelector('.chart-tip');
+  if (!tip || tip.hidden) return;
   const r = wrap.getBoundingClientRect();
   const tw = tip.offsetWidth || 120;
-  let x = e.clientX - r.left;
+  let x = clientX - r.left;
   x = Math.max(tw / 2 + 4, Math.min(r.width - tw / 2 - 4, x));
-  tip.style.transform = `translate(${(x - tw / 2).toFixed(1)}px, 0)`;
+  tip.style.transform = `translate(${(x - tw / 2).toFixed(1)}px,0)`;
 }
-
-function hideChartTip(wrap) {
+function dashTipHide(wrap) {
   const tip = wrap.querySelector('.chart-tip');
   if (tip) tip.hidden = true;
   wrap.querySelectorAll('.bar.on').forEach(b => b.classList.remove('on'));
+  const cross = wrap.querySelector('.cross');
+  if (cross) cross.style.display = 'none';
+  wrap.querySelectorAll('.pt.on').forEach(p => p.classList.remove('on'));
 }
 
-function onDashChartLeave(e) {
-  // A tapped selection must survive the finger lifting, or the reading
-  // vanishes the instant it appears.
-  if (State.dashSel !== null && State.dashSel !== undefined) return;
+function onDashMove(e) {
   const wrap = e.target.closest('.chart-wrap');
-  if (wrap) hideChartTip(wrap);
-}
-
-/* With a mouse, hover already shows the value, so a click can go straight in.
-   With a finger there is no hover: the first tap has to be the reading, or
-   there is no way to check a month without opening it. So on touch a tap
-   selects and the panel offers an explicit control to open it. */
-function onDashChartDown(e) {
-  const wrap = e.target.closest('.chart-wrap');
-  if (!wrap) return;
-  const hit = e.target.closest('[data-i]');
-  if (!hit) return;
-  const i = Number(hit.dataset.i);
-  const p = (State.dashPoints || [])[i];
-  if (!p) return;
-
-  const coarse = e.pointerType === 'touch' || e.pointerType === 'pen';
-  if (coarse) {
-    onDashChartMove(e);             // show the reading immediately
-    State.dashSel = (State.dashSel === i) ? null : i;
-    syncDrillButton();
+  if (!wrap) {
+    const row = e.target.closest('[data-tip]');
+    if (row) { showRowTip(row, e.clientX, e.clientY); } else { hideRowTip(); }
     return;
   }
-  if (!wrap.closest('.chart-scroll') || !wrap.hasAttribute('data-drill')) return;
-  State.dashMonth = p.key;          // mouse: commit on press, not on release
-  State.dashSel = null;
-  renderDashboard();
+  const hit = e.target.closest('.hit');
+  if (!hit) { dashTipHide(wrap); return; }
+  const i = Number(hit.dataset.i);
+  const kind = wrap.dataset.chart;
+
+  if (kind === 'lines') {
+    const p = (State.dashLinePts || [])[i];
+    if (!p) return;
+    const svg = wrap.querySelector('svg');
+    const cross = wrap.querySelector('.cross');
+    const x = hit.getAttribute('x'), w = hit.getAttribute('width');
+    const cx = Number(x) + Number(w) / 2;
+    if (cross) { cross.setAttribute('x1', cx); cross.setAttribute('x2', cx); cross.style.display = ''; }
+    wrap.querySelectorAll('.pt').forEach(pt => pt.classList.remove('on'));
+    wrap.querySelectorAll('.pts.a .pt')[i] && wrap.querySelectorAll('.pts.a .pt')[i].classList.add('on');
+    wrap.querySelectorAll('.pts.b .pt')[i] && wrap.querySelectorAll('.pts.b .pt')[i].classList.add('on');
+    dashTipShow(wrap, p.label, `${fmt(p.a)} · ${fmt(p.b)} profit`);
+  } else if (kind === 'dow') {
+    const d = State.dashData;
+    if (!d) return;
+    wrap.querySelectorAll('.bar').forEach(b => b.classList.toggle('on', Number(b.dataset.i) === i));
+    const n = d.byDowN[i];
+    dashTipShow(wrap, DOW[i] + (n ? ` · ${n} sale${n === 1 ? '' : 's'}` : ''), fmt(d.byDow[i]));
+  }
+  dashTipMove(wrap, e.clientX);
 }
 
-/* The touch affordance: name the month so the button says what it will do. */
-function syncDrillButton() {
-  const slot = $('dashDrillSlot');
-  if (!slot) return;
-  const i = State.dashSel;
-  const p = i === null || i === undefined ? null : (State.dashPoints || [])[i];
-  if (!p || State.dashMonth) { slot.innerHTML = ''; return; }
-  slot.innerHTML = `<button class="mini-btn drill-cta" id="dashDrillBtn">View ${esc(p.label)} by day</button>`;
-  const b = $('dashDrillBtn');
-  if (b) b.addEventListener('click', () => {
-    State.dashMonth = p.key; State.dashSel = null; renderDashboard();
-  });
+function onDashLeave(e) {
+  const wrap = e.target.closest('.chart-wrap');
+  if (wrap) dashTipHide(wrap);
+  hideRowTip();
 }
 
+let rowTipEl = null;
+function showRowTip(row, x, y) {
+  if (!rowTipEl) {
+    rowTipEl = document.createElement('div');
+    rowTipEl.className = 'row-tip';
+    document.body.appendChild(rowTipEl);
+  }
+  rowTipEl.textContent = row.dataset.tip;
+  rowTipEl.style.transform = `translate(${x + 12}px, ${y - 34}px)`;
+  rowTipEl.hidden = false;
+}
+function hideRowTip() { if (rowTipEl) rowTipEl.hidden = true; }
+
+/* ---------- the grid ---------- */
 function renderDashboard() {
   const box = $('dashboardBody');
   if (!box) return;
 
   const chips = $('dashRange');
-  if (chips) {
-    chips.innerHTML = DASH_RANGES.map(r =>
-      `<button class="chip ${State.dashRange === r.key ? 'active' : ''}" data-dashrange="${r.key}">${r.label}</button>`
-    ).join('');
-  }
+  if (chips) chips.innerHTML = DASH_RANGES.map(r =>
+    `<button class="chip ${State.dashRange === r.key ? 'active' : ''}" data-dashrange="${r.key}">${r.label}</button>`).join('');
 
   const d = computeDashboard(State.dashRange);
   State.dashData = d;
+  State.dashLinePts = d.months.map(m => ({ label: m.label, a: m.value, b: 0 }));
+  // Profit per month, on the same costed basis as the headline figure.
+  const pm = {};
+  CDATA.listPurchases().filter(p => p.status !== 'cancelled').forEach(p => {
+    const k = (p.date_iso || '').slice(0, 7);
+    if (!k) return;
+    (p.items || []).forEach(l => {
+      if (l.unit_cost === null || l.unit_cost === undefined) return;
+      const qty = Number(l.qty) || 0;
+      pm[k] = (pm[k] || 0) + ((Number(l.unit_price_net) || 0) - (Number(l.unit_cost) || 0)) * qty;
+    });
+  });
+  State.dashLinePts.forEach((p, i) => { p.b = pm[d.months[i].key] || 0; });
 
-  const kpi = (label, value, sub, cls) =>
-    `<div class="dash-kpi ${cls || ''}">
-       <div class="dk-label">${label}</div>
-       <div class="dk-value">${value}</div>
-       <div class="dk-sub">${sub || ''}</div>
-     </div>`;
+  const arrow = (v) => v === null ? '<span class="chg flat">no prior period</span>'
+    : `<span class="chg ${v >= 0 ? 'up' : 'down'}">${v >= 0 ? '↑' : '↓'} ${Math.abs(v).toFixed(1)}%</span>`;
 
-  const marginText = d.marginPct === null
-    ? 'no cost recorded yet'
-    : `margin ${d.marginPct.toFixed(1)}%` +
-      (d.uncostedLines ? ` · on ${d.coveragePct.toFixed(0)}% of revenue` : '');
+  const catTotal = d.cats.reduce((n, c) => n + c.value, 0) || 1;
+  const cats = d.cats.slice(0, 4);
 
-  // --- the chart, either months or the days inside one month ---------------
-  let chartTitle, chartHTML, chartSub = '';
-  if (State.dashMonth) {
-    const day = computeDaily(State.dashMonth);
-    State.dashPoints = day.points.map(p => ({
-      ...p, full: CDATA.displayDate(p.key) || p.key,
-    }));
-    chartTitle = `<button class="dash-back" id="dashBack" title="Back to months">‹</button>
-                  Net revenue by day · <b>${esc(monthLabel(State.dashMonth))}</b>`;
-    chartSub = `${fmt(day.total)} across ${day.orders} sale${day.orders === 1 ? '' : 's'}`;
-    chartHTML = dashChart(State.dashPoints, { aria: 'Net revenue by day' });
-  } else {
-    State.dashPoints = d.months;
-    chartTitle = 'Net revenue by month';
-    chartSub = d.months.length ? 'Select a month to see it day by day' : '';
-    chartHTML = dashChart(d.months, { drill: true, aria: 'Net revenue by month' });
-  }
-
-  const shownClients = State.dashAllClients ? d.clients : d.clients.slice(0, CLIENTS_COLLAPSED);
-  const moreClients = d.clients.length - CLIENTS_COLLAPSED;
-
-  const rows = (list, cols) => list.length
-    ? `<table class="dash-table"><tbody>${list.map(cols).join('')}</tbody></table>`
-    : '<p class="dash-none">Nothing yet.</p>';
+  const daySales = State.dashDay ? computeDaySales(State.dashDay) : null;
 
   box.innerHTML = `
-    <div class="dash-kpis">
-      ${kpi('Net revenue', fmt(d.netRevenue), `${d.orders} sale${d.orders === 1 ? '' : 's'} · ex-GST`)}
-      ${kpi('Gross profit', fmt(d.grossProfit), marginText, d.grossProfit < 0 ? 'neg' : '')}
-      ${kpi('Outstanding', fmt(d.outstanding),
-            d.overdueCount ? `${fmt(d.overdueAmt)} overdue` : 'nothing overdue',
-            d.overdueCount ? 'neg' : '')}
-      ${kpi('Stock on hand', fmt(d.stockValue), `${d.stockUnits.toLocaleString('en-IN')} units at list`)}
-    </div>
+  <div class="bento">
 
-    ${d.uncostedLines ? `<div class="dash-warn">${d.uncostedLines === 1
-        ? '1 sold line has no cost recorded, so it is left out of profit and margin. Its revenue still counts.'
-        : d.uncostedLines + ' sold lines have no cost recorded, so they are left out of profit and margin. Their revenue still counts.'}</div>` : ''}
-
-    <div class="dash-panel chart-panel">
-      <div class="dash-panel-head">
-        <h3>${chartTitle}</h3>
-        <div class="dash-panel-actions">
-          <span class="dash-sub">${esc(chartSub)}</span>
-          <span id="dashDrillSlot"></span>
-          <button class="mini-btn" id="btnDashPdf" title="Printable sales report with charts">Export PDF</button>
-        </div>
+    <section class="bx bx-move">
+      <div class="bx-head"><h3>Movement</h3><span class="bx-sub">vs previous period</span></div>
+      <div class="move">
+        <div class="move-v">${fmt(d.net)}</div>
+        <div class="move-l">Net revenue ${arrow(d.netChange)}</div>
       </div>
-      ${chartHTML}
-    </div>
-
-    <div class="dash-cols">
-      <div class="dash-panel">
-        <div class="dash-panel-head"><h3>Customers</h3>
-          <span class="dash-sub">${d.clients.length} in this period</span></div>
-        ${rows(shownClients, c => `<tr><td>${esc(c.client)}</td>
-          <td class="dash-n">${c.orders}</td>
-          <td class="dash-r">${fmt(c.revenue)}</td></tr>`)}
-        ${moreClients > 0 ? `<button class="dash-more" id="dashMoreClients">${
-          State.dashAllClients ? 'Show less' : `Show all ${d.clients.length} customers`}</button>` : ''}
+      <div class="move sep">
+        <div class="move-v gold">${fmt(d.profit)}</div>
+        <div class="move-l">Gross profit ${arrow(d.profitChange)}</div>
       </div>
-      <div class="dash-panel">
-        <div class="dash-panel-head"><h3>Top products</h3></div>
-        ${rows(d.topSkus, s => `<tr><td title="${esc(s.name)}">${esc(s.name)}</td>
-          <td class="dash-n">${s.qty}</td>
-          <td class="dash-r">${fmt(s.revenue)}</td></tr>`)}
+    </section>
+
+    <section class="bx bx-cal">
+      ${calendarHTML(State.dashCal, d.byDay)}
+      <div class="cal-foot">${daySales
+        ? `<b>${esc(CDATA.displayDate(State.dashDay) || State.dashDay)}</b> ·
+           ${daySales.length} sale${daySales.length === 1 ? '' : 's'} ·
+           ${fmt(daySales.reduce((n, p) => n + (Number(p.net_total) || 0), 0))}
+           <button class="linkish" id="calClear">clear</button>`
+        : 'Shaded by revenue. Pick a day to see it.'}</div>
+    </section>
+
+    <section class="bx bx-cats">
+      <div class="bx-head"><h3>Revenue by category</h3></div>
+      ${cats.length ? cats.map((c, i) => `
+        <div class="prog" data-tip="${esc(c.name)}: ${esc(fmt(c.value))}">
+          <div class="prog-top"><span>${esc(c.name)}</span><b>${((c.value / catTotal) * 100).toFixed(0)}%</b></div>
+          <div class="prog-track"><i style="width:${((c.value / catTotal) * 100).toFixed(1)}%;--d:${i * 70}ms"></i></div>
+        </div>`).join('') : '<p class="dash-none">Nothing yet.</p>'}
+    </section>
+
+    <section class="bx bx-search">
+      <div class="dash-find">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+        <input id="dashClient" type="search" autocomplete="off" value="${esc(State.dashClient || '')}"
+               placeholder="Filter the whole dashboard by customer…"/>
+        ${State.dashClient ? '<button class="dash-findclear" id="dashClientClear" title="Clear">×</button>' : ''}
       </div>
-    </div>
+      ${State.dashClient ? `<div class="find-note">Showing <b>${d.orders}</b> of ${d.allOrders} sales</div>` : ''}
+    </section>
 
-    <p class="dash-foot">Revenue and profit come from recorded purchases, the same data Shubh Pulse reads.
-      Monthly overheads, EBITDA and tax stay in Pulse.</p>`;
+    <section class="bx bx-trend">
+      <div class="bx-head">
+        <h3>Revenue &amp; profit</h3>
+        <span class="legend"><i class="k-red"></i>Revenue <i class="k-gold"></i>Profit</span>
+      </div>
+      ${svgLines(State.dashLinePts)}
+    </section>
 
-  const back = $('dashBack');
-  if (back) back.addEventListener('click', () => { State.dashMonth = null; renderDashboard(); });
-  const more = $('dashMoreClients');
-  if (more) more.addEventListener('click', () => {
-    State.dashAllClients = !State.dashAllClients; renderDashboard();
-  });
-  const pdf = $('btnDashPdf');
-  if (pdf) pdf.addEventListener('click', exportDashboardPDF);
-  State.dashSel = null;
-  syncDrillButton();
+    <section class="bx bx-coll">
+      <div class="bx-head"><h3>Collection rate</h3></div>
+      ${svgDonut(d.collectionPct === null ? 0 : d.collectionPct, C_RED, 'Collection rate', 'collected')}
+      <p class="bx-note">${d.collectionPct === null
+        ? 'Nothing billed in this period.'
+        : `${fmt(d.collected)} in of ${fmt(d.billed)} billed.`}</p>
+      <button class="bx-cta" id="goPayments">${d.overdueCount
+        ? `${d.overdueCount} overdue · ${fmt(d.overdueAmt)}` : 'Open Payments'}</button>
+    </section>
+
+    <section class="bx bx-stock">
+      <div class="bx-head"><h3>Stock health</h3></div>
+      <div class="stock-bar">
+        <i class="s-ok"   style="flex:${d.inStock || 0}"></i>
+        <i class="s-low"  style="flex:${d.lowStock || 0}"></i>
+        <i class="s-out"  style="flex:${d.outStock || 0}"></i>
+      </div>
+      <div class="stock-keys">
+        <span><i class="s-ok"></i>${d.inStock} healthy</span>
+        <span><i class="s-low"></i>${d.lowStock} low</span>
+        <span><i class="s-out"></i>${d.outStock} out</span>
+      </div>
+      <p class="bx-note">${fmt(d.stockValue)} on the shelf · ${d.stockUnits.toLocaleString('en-IN')} units</p>
+      <button class="bx-cta ghost" id="goInventory">Open Inventory</button>
+    </section>
+
+    <section class="bx bx-paid">
+      <div class="bx-head"><h3>Collected vs owed</h3>
+        <span class="legend"><i class="k-red"></i>In <i class="k-gold"></i>Owed</span></div>
+      ${svgStack(d.months)}
+    </section>
+
+    <section class="bx bx-dow">
+      <div class="bx-head"><h3>Busiest days</h3></div>
+      ${svgDow(d.byDow, d.byDowN)}
+    </section>
+
+    <section class="bx bx-split">
+      <div class="bx-head"><h3>Where the money goes</h3></div>
+      ${svgSplitDonut(d.profit, d.cogs, 'Margin', 'Cost')}
+      <div class="split-keys">
+        <span><i class="k-red"></i>Gross profit ${fmt(d.profit)}</span>
+        <span><i class="k-gold"></i>Cost of goods ${fmt(d.cogs)}</span>
+      </div>
+    </section>
+
+    <section class="bx bx-cust">
+      <div class="bx-head"><h3>Customers</h3><span class="bx-sub">${d.clients.length} in this period</span></div>
+      ${d.clients.length ? `<table class="dash-table"><tbody>${
+        (State.dashAllClients ? d.clients : d.clients.slice(0, 5)).map(c =>
+          `<tr><td>${esc(c.client)}</td><td class="dash-n">${c.orders}</td>
+           <td class="dash-r">${fmt(c.revenue)}</td></tr>`).join('')}</tbody></table>
+        ${d.clients.length > 5 ? `<button class="linkish" id="dashMoreClients">${
+          State.dashAllClients ? 'Show fewer' : `Show all ${d.clients.length}`}</button>` : ''}`
+        : '<p class="dash-none">Nothing yet.</p>'}
+    </section>
+
+    <section class="bx bx-prod">
+      <div class="bx-head"><h3>Top products</h3>
+        <button class="mini-btn" id="btnDashPdf" title="Printable sales report with charts">Export PDF</button></div>
+      ${d.skus.length ? `<table class="dash-table"><tbody>${d.skus.slice(0, 6).map(s =>
+        `<tr><td title="${esc(s.name)}">${esc(s.name)}</td><td class="dash-n">${s.qty}</td>
+         <td class="dash-r">${fmt(s.revenue)}</td></tr>`).join('')}</tbody></table>`
+        : '<p class="dash-none">Nothing yet.</p>'}
+    </section>
+
+  </div>
+
+  ${d.uncosted ? `<div class="dash-warn">${d.uncosted === 1
+      ? '1 sold line has no cost recorded, so it is left out of profit and margin. Its revenue still counts.'
+      : d.uncosted + ' sold lines have no cost recorded, so they are left out of profit and margin. Their revenue still counts.'}</div>` : ''}
+  <p class="dash-foot">Computed from recorded sales, stock and payments — the same data Shubh Pulse reads.
+    Monthly overheads, EBITDA and tax stay in Pulse.</p>`;
+
+  const on = (id, fn) => { const el = $(id); if (el) el.addEventListener('click', fn); };
+  on('goPayments', openPayments);
+  on('goInventory', openInventory);
+  on('btnDashPdf', exportDashboardPDF);
+  on('dashMoreClients', () => { State.dashAllClients = !State.dashAllClients; renderDashboard(); });
+  on('calClear', () => { State.dashDay = null; renderDashboard(); });
+  on('dashClientClear', () => { State.dashClient = ''; renderDashboard(); });
 }
 
 function onDashRangeClick(e) {
   const b = e.target.closest('[data-dashrange]');
   if (!b) return;
   State.dashRange = b.dataset.dashrange;
-  State.dashMonth = null;           // a new window invalidates the month drilled into
   renderDashboard();
+}
+
+function onDashBodyClick(e) {
+  const nav = e.target.closest('[data-cal]');
+  if (nav) {
+    const [y, m] = State.dashCal.split('-').map(Number);
+    const d = new Date(y, m - 1 + Number(nav.dataset.cal), 1);
+    State.dashCal = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+    renderDashboard();
+    return;
+  }
+  const day = e.target.closest('[data-day]');
+  if (day) {
+    State.dashDay = State.dashDay === day.dataset.day ? null : day.dataset.day;
+    renderDashboard();
+  }
+}
+
+let dashFindCaret = null;
+function onDashInput(e) {
+  const el = e.target.closest('#dashClient');
+  if (!el) return;
+  dashFindCaret = el.selectionStart;
+  State.dashClient = el.value;
+  renderDashboard();
+  // The grid is rebuilt on every keystroke, so focus has to be put back or
+  // only the first character ever lands.
+  const again = $('dashClient');
+  if (again) {
+    again.focus();
+    try { again.setSelectionRange(dashFindCaret, dashFindCaret); } catch (err) {}
+  }
 }
 
 /* ---------------- Sales report PDF ----------------
