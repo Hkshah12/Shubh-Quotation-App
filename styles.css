@@ -176,6 +176,29 @@ body.inv-mode #inventoryView { display: flex; grid-column: 1 / -1; }
   .inv-card-foot .stepper { flex-shrink: 0; }
 }
 
+/* ---------- View switching ----------
+   One short, critically damped settle on entry. No overshoot: nobody threw
+   the page, they pressed a tab. Interruptible because it is a one-shot
+   animation on a freshly shown element - switching again simply restarts it. */
+.view-enter { animation: viewIn .26s cubic-bezier(.32,.72,0,1) both; }
+@keyframes viewIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+.topbar button.view-active { background: var(--primary); border-color: var(--primary); color: #fff; }
+.topbar button.view-active:hover { background: var(--primary-600); border-color: var(--primary-600); }
+
+/* The brand is a button now, so strip the button chrome and keep the cursor
+   honest about it being a link home. */
+.brand { background: none; border: none; padding: 0; text-align: left; cursor: pointer;
+  display: flex; align-items: center; gap: 10px; border-radius: 10px;
+  transition: opacity .15s ease, transform .15s cubic-bezier(.32,.72,0,1); }
+.brand:hover { opacity: .78; }
+.brand:active { transform: scale(.98); }
+.brand:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .view-enter { animation: none; }
+}
+
 /* ---------- Dashboard view ---------- */
 /* Motion here is short, critically damped and interruptible. The easing below
    is the closest cubic-bezier to a spring that settles without overshoot;
@@ -222,6 +245,11 @@ body.inv-mode #dashboardView, body.pay-mode #dashboardView { display: none !impo
 .dash-sub { font-size: 11.5px; color: var(--sub); }
 
 /* --- chart --------------------------------------------------------------- */
+/* The plot scrolls sideways rather than shrinking bars below a finger's
+   width. touch-action keeps that scroll native and off the main thread. */
+.chart-scroll { overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch;
+  touch-action: pan-x; scrollbar-width: thin; margin: 0 -2px; }
+.chart-scroll.is-wide { cursor: grab; }
 .chart-wrap { position: relative; }
 .dash-svg { width: 100%; height: 210px; display: block; overflow: visible; }
 .bar-fill { fill: var(--primary); opacity: .82;
@@ -433,6 +461,19 @@ body.pay-mode #paymentsView { display: flex; grid-column: 1 / -1; }
 .qc-due { font-size:11px; font-weight:700; color:#b26a00; }
 
 /* saved-quotes toolbar + filters */
+/* Saved-quotes search */
+.saved-search { position: relative; display: flex; align-items: center; margin-bottom: 10px; }
+.saved-search svg { position: absolute; left: 11px; width: 16px; height: 16px; color: var(--sub); pointer-events: none; }
+.saved-search input { width: 100%; padding: 10px 34px 10px 34px; border: 1px solid var(--border);
+  border-radius: 10px; background: var(--card); font-size: 13.5px; color: var(--fg);
+  transition: border-color .15s ease, box-shadow .15s ease; }
+.saved-search input:focus { outline: none; border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(192,0,0,.10); }
+.saved-search input::-webkit-search-cancel-button { display: none; }
+.saved-clear { position: absolute; right: 8px; background: none; border: none; color: var(--sub);
+  font-size: 18px; line-height: 1; padding: 2px 6px; border-radius: 6px; }
+.saved-clear:hover { color: var(--primary); background: var(--muted); }
+
 .saved-toolbar { position:sticky; top:0; background:#fff; padding-bottom:10px; margin-bottom:10px; border-bottom:1px solid var(--border); z-index:1; }
 .saved-summary { font-size:12.5px; color:var(--sub); margin-bottom:8px; }
 .saved-summary b { color:var(--fg); }
@@ -564,11 +605,16 @@ body.pay-mode #paymentsView { display: flex; grid-column: 1 / -1; }
   .app { height: auto; min-height: 100vh; min-height: 100dvh; }
   header.topbar { position: sticky; top: 0; flex-wrap: wrap; gap: 8px; padding: 8px 12px; }
   .topbar .spacer { display: none; }
-  .brand { flex: 1 1 100%; }
-  .brand h1 { font-size: 19px; }
-  .brand p { display: none; }
-  .brand .logo { width: 38px; height: 38px; }
-  .topbar button { flex: 1 1 0; padding: 8px 6px; font-size: 12.5px; text-align: center; }
+  /* Six buttons plus a full-width brand pushed the header to three rows and
+     ate the screen before any content. The mark alone is the way home - that
+     is the convention everywhere - so the wordmark steps aside and the row
+     stays compact. */
+  .brand { flex: 0 0 auto; }
+  .brand .brand-text { display: none; }
+  .brand .logo { width: 36px; height: 36px; }
+  .topbar button { flex: 1 1 auto; padding: 8px 9px; font-size: 12.5px; text-align: center;
+    min-height: 38px; }
+  .topbar button.primary { flex: 1 1 100%; }
   .main { display: block; }
   .catalog { border-right: none; }
   .catalog-tools { padding: 10px 12px 6px; }

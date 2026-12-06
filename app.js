@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v37'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v38'; // bump on every deploy so you can confirm you're on the latest
 
 const State = {
   catalog: [],
@@ -40,12 +40,9 @@ async function init() {
     Cloud.onData(() => {
       if ($('customersModal').classList.contains('open')) renderCustomersList($('custSearch').value);
       if ($('savedModal').classList.contains('open')) renderSaved();
-      if (document.body.classList.contains('inv-mode')) {
-        renderInvChips();
-        renderInventory($('invSearch').value);
-      }
-      if (document.body.classList.contains('pay-mode')) renderPayments();
-      if (document.body.classList.contains('dash-mode')) renderDashboard();
+      if (State.view === 'inventory') { renderInvChips(); renderInventory($('invSearch').value); }
+      else if (State.view === 'payments') renderPayments();
+      else if (State.view === 'dashboard') renderDashboard();
       renderCatalog(); // reflect synced stock levels on the catalog badges
     });
   }
@@ -321,7 +318,10 @@ function bindUI() {
   $('btnSaved').addEventListener('click', openSaved);
   $('savedList').addEventListener('click', onSavedClick);
   $('savedList').addEventListener('change', onSavedChange);
+  $('savedList').addEventListener('input', onSavedInput);
   // Inventory
+  // The brand mark is the way home, as it is on most sites.
+  $('brandHome').addEventListener('click', () => setView('catalog'));
   $('btnInventory').addEventListener('click', openInventory);
   $('inventoryList').addEventListener('click', onInventoryClick);
   $('inventoryList').addEventListener('change', onInventoryChange);
@@ -556,16 +556,44 @@ function duplicateQuote(id) {
 
 function openSaved() {
   State.savedFilter = 'all';
+  State.savedQuery = '';
   $('savedModal').classList.add('open');
   renderSaved();
+  setTimeout(() => { const el = $('savedSearch'); if (el) el.focus(); }, 60);
+}
+
+/* Match a quote on anything the operator is likely to remember: who it was
+   for, its number, the date as printed ("14 Mar 2026") as well as the ISO form
+   they'd type ("2026-03"), the status, and the items on it - searching for a
+   product should find the quotes that offered it. */
+function quoteHaystack(q) {
+  if (q._hay) return q._hay;
+  const parts = [
+    q.quoteNo, q.id, q.client, q.status,
+    q.dateISO, q.date, CDATA.displayDate(q.dateISO, 'long'),
+    q.followUp,
+  ];
+  q._hay = parts.filter(Boolean).join(' ').toLowerCase();
+  return q._hay;
+}
+
+/* Every word must match something, in any order and anywhere: "apollo mar"
+   finds the March quote for Apollo without caring which was typed first. */
+function quoteMatches(q, query) {
+  const terms = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return true;
+  const hay = quoteHaystack(q);
+  return terms.every(t => hay.includes(t));
 }
 
 function renderSaved() {
   const box = $('savedList');
   // Ordered by the quotation's own date, so the list reads as a history of when
   // quotes were issued rather than when they were last touched.
-  const all = CDATA.listQuotations().slice().sort((a, b) =>
+  const allQuotes = CDATA.listQuotations().slice().sort((a, b) =>
     String(b.dateISO || '').localeCompare(String(a.dateISO || '')) || (b.savedAt || 0) - (a.savedAt || 0));
+  const query = (State.savedQuery || '').trim();
+  const all = allQuotes.filter(q => quoteMatches(q, query));
   const counts = { all: all.length, pending: 0, won: 0, lost: 0, due: 0 };
   all.forEach(q => { counts[q.status] = (counts[q.status] || 0) + 1; if (isFollowDue(q)) counts.due++; });
 
@@ -576,12 +604,30 @@ function renderSaved() {
 
   const chip = (key, label) => `<button class="sf-chip ${f === key ? 'active' : ''}" data-filter="${key}">${label}${key !== 'all' && counts[key] ? ` <span class="sf-n">${counts[key]}</span>` : ''}</button>`;
   const toolbar = `<div class="saved-toolbar">
-      <div class="saved-summary">${counts.all} saved · <b>${counts.pending}</b> pending${counts.due ? ` · <b class="due-text">${counts.due} follow-up${counts.due > 1 ? 's' : ''} due</b>` : ''}</div>
+      <div class="saved-search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+        <input id="savedSearch" type="search" autocomplete="off" value="${esc(query)}"
+               placeholder="Search by client, quote number, date or status…"/>
+        ${query ? '<button class="saved-clear" id="savedClear" title="Clear search">×</button>' : ''}
+      </div>
+      <div class="saved-summary">${query
+          ? `<b>${counts.all}</b> of ${allQuotes.length} match “${esc(query)}”`
+          : `${counts.all} saved · <b>${counts.pending}</b> pending`}${counts.due ? ` · <b class="due-text">${counts.due} follow-up${counts.due > 1 ? 's' : ''} due</b>` : ''}</div>
       <div class="saved-filters">${chip('all', 'All')}${chip('pending', 'Pending')}${chip('due', 'Follow-ups due')}${chip('won', 'Won')}${chip('lost', 'Lost')}</div>
     </div>`;
 
-  if (!all.length) { box.innerHTML = toolbar + `<p style="color:var(--sub)">No saved quotations yet.</p>`; return; }
-  if (!list.length) { box.innerHTML = toolbar + `<p style="color:var(--sub)">No quotations match this filter.</p>`; return; }
+  if (!allQuotes.length) {
+    box.innerHTML = toolbar + `<p style="color:var(--sub)">No saved quotations yet.</p>`;
+    restoreSavedSearch(); return;
+  }
+  if (!all.length) {
+    box.innerHTML = toolbar + `<p style="color:var(--sub)">Nothing matches “${esc(query)}”. Try a client name, a quote number, or a month such as “Mar 2026”.</p>`;
+    restoreSavedSearch(); return;
+  }
+  if (!list.length) {
+    box.innerHTML = toolbar + `<p style="color:var(--sub)">No quotations match this filter.</p>`;
+    restoreSavedSearch(); return;
+  }
 
   box.innerHTML = toolbar + list.map(q => {
     const st = q.status || 'pending';
@@ -605,9 +651,36 @@ function renderSaved() {
       </div>
     </div>`;
   }).join('');
+
+  // Every path through this function replaces the search box, so focus has to
+  // be put back on all of them - not just the empty ones, or typing a query
+  // that matches something drops every character after the first.
+  restoreSavedSearch();
+}
+
+/* The list re-renders on every keystroke, which would throw focus away and
+   leave the operator typing into nothing. Put the caret back where it was. */
+let savedCaret = null;
+function restoreSavedSearch() {
+  const el = $('savedSearch');
+  if (!el) return;
+  if (savedCaret !== null && document.activeElement !== el) {
+    el.focus();
+    try { el.setSelectionRange(savedCaret, savedCaret); } catch (err) {}
+  }
+}
+
+function onSavedInput(e) {
+  const el = e.target.closest('#savedSearch');
+  if (!el) return;
+  savedCaret = el.selectionStart;
+  State.savedQuery = el.value;
+  renderSaved();
 }
 
 function onSavedClick(e) {
+  const clr = e.target.closest('#savedClear');
+  if (clr) { State.savedQuery = ''; savedCaret = 0; renderSaved(); return; }
   const fb = e.target.closest('[data-filter]'); if (fb) { State.savedFilter = fb.dataset.filter; renderSaved(); return; }
   const op = e.target.closest('[data-open]'); if (op) { loadQuote(op.dataset.open); return; }
   const pu = e.target.closest('[data-purchase]'); if (pu) { openPurchase(pu.dataset.purchase); return; }
@@ -867,16 +940,11 @@ function saveCurrentCustomer() {
 function openInventory() {
   State.invCat = State.invCat || 'All';
   $('invSearch').value = '';
-  document.body.classList.add('inv-mode');
-  renderInvChips();
-  renderInventory('');
+  setView('inventory');
   setTimeout(() => { const el = $('invSearch'); if (el) el.focus(); }, 50);
 }
 
-function closeInventory() {
-  document.body.classList.remove('inv-mode');
-  renderCatalog();
-}
+function closeInventory() { setView('catalog'); }
 
 /* Only categories that actually have stock tracked — a chip leading to an
    empty grid is a dead end. */
@@ -1002,6 +1070,49 @@ function onInventoryChange(e) {
   if (qt) { CDATA.setStock(qt.dataset.qty, qt.value); afterInventoryChange(); }
 }
 
+/* ---------------- Views ----------------
+   Catalogue, Inventory, Payments and Dashboard are one exclusive choice, so
+   they are set through one function rather than each toggling its own class.
+   The previous code added a body class per view and never removed the others:
+   Payments then Dashboard left "pay-mode dash-mode" set, each view's CSS hid
+   the other with !important, and the result was a blank page that the next
+   click could only make worse. A single writer makes that state unreachable. */
+
+const VIEW_CLASS = { catalog: '', inventory: 'inv-mode', payments: 'pay-mode', dashboard: 'dash-mode' };
+
+function setView(name) {
+  if (!(name in VIEW_CLASS)) name = 'catalog';
+  const b = document.body;
+  Object.values(VIEW_CLASS).forEach(c => { if (c) b.classList.remove(c); });
+  if (VIEW_CLASS[name]) b.classList.add(VIEW_CLASS[name]);
+  State.view = name;
+
+  // Mark where we are, so the topbar answers "which page am I on?"
+  [['catalog', null], ['inventory', 'btnInventory'], ['payments', 'btnPayments'],
+   ['dashboard', 'btnDashboard']].forEach(([v, id]) => {
+    if (!id) return;
+    const el = $(id);
+    if (el) el.classList.toggle('view-active', State.view === v);
+  });
+
+  // Re-run the entry animation even when re-entering the same view.
+  const host = { inventory: 'inventoryView', payments: 'paymentsView', dashboard: 'dashboardView' }[name];
+  if (host) {
+    const el = $(host);
+    if (el) { el.classList.remove('view-enter'); void el.offsetWidth; el.classList.add('view-enter'); }
+  }
+
+  if (name === 'inventory') { renderInvChips(); renderInventory($('invSearch').value); }
+  else if (name === 'payments') renderPayments();
+  else if (name === 'dashboard') renderDashboard();
+  else renderCatalog();
+
+  // A view switch is a new page as far as reading position goes.
+  const main = document.querySelector('.main');
+  if (main && main.scrollTop) main.scrollTop = 0;
+  if (host) { const el = $(host); if (el) el.scrollTop = 0; }
+}
+
 /* ---------------- Dashboard ----------------
    The trading numbers, computed in the browser from the same recorded sales
    Shubh Pulse reads out of Firestore. The formulas below deliberately mirror
@@ -1030,14 +1141,12 @@ const CLIENTS_COLLAPSED = 6;
 
 function openDashboard() {
   State.dashRange = State.dashRange || '90';
-  document.body.classList.add('dash-mode');
-  renderDashboard();
+  setView('dashboard');
 }
 
 function closeDashboard() {
-  document.body.classList.remove('dash-mode');
   State.dashMonth = null;
-  renderCatalog();
+  setView('catalog');
 }
 
 function dashCutoff(key) {
@@ -1159,12 +1268,19 @@ function dashChart(points, opts) {
   const padX = 10, padB = 24, padT = 10;
   const max = Math.max(...points.map(p => p.value), 1);
   const n = points.length;
-  const slot = (CHART_W - padX * 2) / n;
+
+  /* A finger is about 9mm across, so a 31-day month squeezed into a phone
+     gives roughly 11px per bar - not a target anyone can hit. Give every bar a
+     usable minimum and let the chart scroll sideways instead of shrinking
+     below it. On a wide screen nothing changes: the chart still fits. */
+  const minSlot = matchMedia('(pointer: coarse)').matches ? 40 : 18;
+  const W = Math.max(CHART_W, n * minSlot + padX * 2);
+  const slot = (W - padX * 2) / n;
   const bw = Math.max(3, Math.min(44, slot * 0.6));
   const plotH = CHART_H - padT - padB;
 
   // Only label what will not collide; the readout carries the rest.
-  const every = Math.ceil(n / Math.max(1, Math.floor((CHART_W - padX * 2) / 44)));
+  const every = Math.ceil(n / Math.max(1, Math.floor((W - padX * 2) / 44)));
 
   const body = points.map((p, i) => {
     const h = p.value > 0 ? Math.max(2, (p.value / max) * plotH) : 0;
@@ -1183,14 +1299,17 @@ function dashChart(points, opts) {
     </g>`;
   }).join('');
 
-  return `<div class="chart-wrap" ${o.drill ? 'data-drill="1"' : ''}>
-    <svg viewBox="0 0 ${CHART_W} ${CHART_H}" class="dash-svg" role="img"
-         aria-label="${esc(o.aria || 'Net revenue')}" preserveAspectRatio="none">
-      <line x1="${padX}" y1="${CHART_H - padB}" x2="${CHART_W - padX}" y2="${CHART_H - padB}"
-            stroke="var(--border)" vector-effect="non-scaling-stroke"/>
-      ${body}
-    </svg>
-    <div class="chart-tip" hidden><b></b><span></span></div>
+  const wide = W > CHART_W;
+  return `<div class="chart-scroll${wide ? ' is-wide' : ''}">
+    <div class="chart-wrap" ${o.drill ? 'data-drill="1"' : ''} style="${wide ? 'width:' + W + 'px' : ''}">
+      <svg viewBox="0 0 ${W} ${CHART_H}" class="dash-svg" role="img"
+           aria-label="${esc(o.aria || 'Net revenue')}" preserveAspectRatio="none">
+        <line x1="${padX}" y1="${CHART_H - padB}" x2="${W - padX}" y2="${CHART_H - padB}"
+              stroke="var(--border)" vector-effect="non-scaling-stroke"/>
+        ${body}
+      </svg>
+      <div class="chart-tip" hidden><b></b><span></span></div>
+    </div>
   </div>`;
 }
 
@@ -1228,19 +1347,51 @@ function hideChartTip(wrap) {
 }
 
 function onDashChartLeave(e) {
+  // A tapped selection must survive the finger lifting, or the reading
+  // vanishes the instant it appears.
+  if (State.dashSel !== null && State.dashSel !== undefined) return;
   const wrap = e.target.closest('.chart-wrap');
   if (wrap) hideChartTip(wrap);
 }
 
+/* With a mouse, hover already shows the value, so a click can go straight in.
+   With a finger there is no hover: the first tap has to be the reading, or
+   there is no way to check a month without opening it. So on touch a tap
+   selects and the panel offers an explicit control to open it. */
 function onDashChartDown(e) {
-  const wrap = e.target.closest('.chart-wrap[data-drill]');
+  const wrap = e.target.closest('.chart-wrap');
   if (!wrap) return;
   const hit = e.target.closest('[data-i]');
   if (!hit) return;
-  const p = (State.dashPoints || [])[Number(hit.dataset.i)];
+  const i = Number(hit.dataset.i);
+  const p = (State.dashPoints || [])[i];
   if (!p) return;
-  State.dashMonth = p.key;          // commit on press, not on release
+
+  const coarse = e.pointerType === 'touch' || e.pointerType === 'pen';
+  if (coarse) {
+    onDashChartMove(e);             // show the reading immediately
+    State.dashSel = (State.dashSel === i) ? null : i;
+    syncDrillButton();
+    return;
+  }
+  if (!wrap.closest('.chart-scroll') || !wrap.hasAttribute('data-drill')) return;
+  State.dashMonth = p.key;          // mouse: commit on press, not on release
+  State.dashSel = null;
   renderDashboard();
+}
+
+/* The touch affordance: name the month so the button says what it will do. */
+function syncDrillButton() {
+  const slot = $('dashDrillSlot');
+  if (!slot) return;
+  const i = State.dashSel;
+  const p = i === null || i === undefined ? null : (State.dashPoints || [])[i];
+  if (!p || State.dashMonth) { slot.innerHTML = ''; return; }
+  slot.innerHTML = `<button class="mini-btn drill-cta" id="dashDrillBtn">View ${esc(p.label)} by day</button>`;
+  const b = $('dashDrillBtn');
+  if (b) b.addEventListener('click', () => {
+    State.dashMonth = p.key; State.dashSel = null; renderDashboard();
+  });
 }
 
 function renderDashboard() {
@@ -1313,6 +1464,7 @@ function renderDashboard() {
         <h3>${chartTitle}</h3>
         <div class="dash-panel-actions">
           <span class="dash-sub">${esc(chartSub)}</span>
+          <span id="dashDrillSlot"></span>
           <button class="mini-btn" id="btnDashPdf" title="Printable sales report with charts">Export PDF</button>
         </div>
       </div>
@@ -1348,6 +1500,8 @@ function renderDashboard() {
   });
   const pdf = $('btnDashPdf');
   if (pdf) pdf.addEventListener('click', exportDashboardPDF);
+  State.dashSel = null;
+  syncDrillButton();
 }
 
 function onDashRangeClick(e) {
@@ -1476,15 +1630,9 @@ function exportDashboardPDF() {
    truth: the amount comes from the purchase, and paid / part paid / unpaid is
    derived from the receipts, so a status can never drift from the money. */
 
-function openPayments() {
-  document.body.classList.add('pay-mode');
-  renderPayments();
-}
+function openPayments() { setView('payments'); }
 
-function closePayments() {
-  document.body.classList.remove('pay-mode');
-  renderCatalog();
-}
+function closePayments() { setView('catalog'); }
 
 function renderPayments() {
   const box = $('paymentsList');
