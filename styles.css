@@ -570,6 +570,15 @@ body.pay-mode #paymentsView { display: flex; grid-column: 1 / -1; }
 .qc-due { font-size:11px; font-weight:700; color:#b26a00; }
 
 /* saved-quotes toolbar + filters */
+/* Auto-save */
+.qc-autosave { margin-left: auto; font-size: 11px; font-weight: 700; color: #1e7e34;
+  background: #e6f4ea; padding: 2px 9px; border-radius: 999px; white-space: nowrap; }
+.qc-autosave.flash { animation: savedPop .5s cubic-bezier(.32,.72,0,1); }
+@keyframes savedPop { from { opacity: 0; transform: translateY(-2px); } to { opacity: 1; transform: none; } }
+.qc-draft { font-size: 10.5px; font-weight: 800; color: #7a4e00; background: #fff3e0;
+  border: 1px solid #f0d9a8; padding: 1px 8px; border-radius: 5px; }
+@media (prefers-reduced-motion: reduce) { .qc-autosave.flash { animation: none; } }
+
 /* Saved-quotes search */
 .saved-search { position: relative; display: flex; align-items: center; margin-bottom: 10px; }
 .saved-search svg { position: absolute; left: 11px; width: 16px; height: 16px; color: var(--sub); pointer-events: none; }

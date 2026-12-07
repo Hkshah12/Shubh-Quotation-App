@@ -196,6 +196,9 @@
       status: QUOTE_STATUSES.indexOf(d.status) >= 0 ? d.status : 'pending',
       followUp: d.followUp || '', revisionOf: d.revisionOf || '',
       savedAt: d.savedAt || 0, createdAt: d.createdAt || 0,
+      // The list needs to tell a draft from a numbered quotation, so this has
+      // to survive the summary rather than being dropped with the rest.
+      isDraft: !!d.isDraft,
     }));
   }
   function getQuotation(id) { return readQuotes().find(q => q.id === id) || null; }

@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v39'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v40'; // bump on every deploy so you can confirm you're on the latest
 
 const State = {
   catalog: [],
@@ -254,6 +254,7 @@ function recalc() {
   const n = State.cart.reduce((s, c) => s + c.qty, 0);
   $('mcbCount').textContent = State.cart.length + (State.cart.length === 1 ? ' item' : ' items') + (n ? ' · ' + n + ' qty' : '');
   $('mcbTotal').textContent = fmt(t.grandTotal);
+  autosaveSoon();   // every cart, discount or GST change lands here
 }
 
 /* ---------------- UI bindings ---------------- */
@@ -320,6 +321,18 @@ function bindUI() {
   $('savedList').addEventListener('change', onSavedChange);
   $('savedList').addEventListener('input', onSavedInput);
   // Inventory
+  /* Auto-save triggers. The client fields fire as they are typed; the cart,
+     discounts and totals re-render through recalc(), which calls autosaveSoon
+     itself, so adding an item or changing a quantity is covered without
+     listening to each control separately. */
+  ['clientName', 'clientContact', 'clientPhone', 'clientEmail', 'clientAddress']
+    .forEach(id => $(id).addEventListener('input', autosaveSoon));
+  // Leaving the page is the last chance to keep what is on screen.
+  window.addEventListener('beforeunload', autosaveNow);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') autosaveNow();
+  });
+
   // The brand mark is the way home, as it is on most sites.
   $('brandHome').addEventListener('click', () => setView('catalog'));
   $('btnInventory').addEventListener('click', openInventory);
@@ -369,7 +382,12 @@ function bindUI() {
 }
 
 function newQuote() {
-  if (State.cart.length && !confirm('Start a new quotation? Current items will be cleared.')) return;
+  // Nothing is lost by saying yes: whatever is on screen has already been kept
+  // as a draft, so the warning can say so rather than sounding final.
+  autosaveNow();
+  const kept = State.draftId ? ' It stays in Saved Quotes as a draft.' : '';
+  if (State.cart.length && !confirm('Start a new quotation?' + kept + ' Current items will be cleared.')) return;
+  State.draftId = null;
   State.cart = []; State.overall = { value: 0, type: 'percent' }; State.showTotals = true;
   State.revisionOf = ''; State.quoteCtx = { mode: 'new' }; State.quoteDateISO = '';
   $('printDoc').dataset.quoteNo = '';
@@ -439,6 +457,7 @@ async function saveQuote() {
   const isUpdate = !!(quoteNo && CDATA.getQuotation(idOf(quoteNo)));
   if (!quoteNo) { quoteNo = (await CDATA.nextQuoteNo()).quoteNo; $('printDoc').dataset.quoteNo = quoteNo; }
   CDATA.saveQuotation(collectQuote(quoteNo));
+  clearDraft();
   markSavedContext(quoteNo);
   alert(isUpdate ? ('Quotation ' + quoteNo + ' updated.') : ('Quotation saved as ' + quoteNo + '.'));
 }
@@ -484,7 +503,69 @@ function renderQuoteContext() {
   }
   el.innerHTML = html;
 }
+/* ---------------- Auto-save ----------------
+   A quote in progress is kept the moment it is worth keeping: a client name
+   and at least one item. Close the tab, press New Quote or lose the laptop,
+   and the work is still in Saved Quotes.
+
+   A draft does NOT take a quotation number. Numbers are a sequence the
+   business reads - burning SE/Q/0042 on something abandoned half-built leaves
+   a hole nobody can explain later. A draft carries a provisional id instead
+   and is handed a real number the moment it is saved, printed or exported,
+   at which point the draft record is removed so there is never a duplicate.
+
+   Writing on every keystroke would mean a localStorage write and a Firestore
+   push per character, so it settles for a moment first. */
+const AUTOSAVE_IDLE_MS = 900;
+let autosaveTimer = null;
+
+function autosaveSoon() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(autosaveNow, AUTOSAVE_IDLE_MS);
+}
+
+function autosaveNow() {
+  clearTimeout(autosaveTimer);
+  // A numbered quote is already owned by the normal save path; a draft with no
+  // name or no items is not yet a quotation, just an empty form.
+  if ($('printDoc').dataset.quoteNo) return;
+  const name = ($('clientName').value || '').trim();
+  if (!name || !State.cart.length) return;
+
+  if (!State.draftId) State.draftId = 'DRAFT-' + Date.now().toString(36).toUpperCase();
+  const rec = collectQuote(State.draftId);
+  rec.isDraft = true;
+  try {
+    CDATA.saveQuotation(rec);
+    showAutosaved();
+  } catch (e) { /* a full disk must never block typing */ }
+}
+
+/* Promote the draft once the quote earns a real number, so the same quotation
+   does not sit in the list twice. */
+function clearDraft() {
+  if (!State.draftId) return;
+  try { CDATA.deleteQuotation(State.draftId); } catch (e) {}
+  State.draftId = null;
+}
+
+function showAutosaved() {
+  const el = $('quoteContext');
+  if (!el) return;
+  let tag = el.querySelector('.qc-autosave');
+  if (!tag) {
+    tag = document.createElement('span');
+    tag.className = 'qc-autosave';
+    el.appendChild(tag);
+  }
+  tag.textContent = 'Draft saved';
+  tag.classList.remove('flash');
+  void tag.offsetWidth;
+  tag.classList.add('flash');
+}
+
 function markSavedContext(quoteNo) {
+  State.draftId = null;
   const q = CDATA.getQuotation(idOf(quoteNo));
   State.revisionOf = (q && q.revisionOf) || State.revisionOf || '';
   State.quoteCtx = { mode: 'existing', quoteNo, status: (q && q.status) || 'pending' };
@@ -523,9 +604,21 @@ function loadQuote(id) {
   const q = CDATA.getQuotation(id);
   if (!q) return;
   applyQuoteToEditor(q);
-  $('printDoc').dataset.quoteNo = q.quoteNo || '';
-  State.revisionOf = q.revisionOf || '';
-  State.quoteCtx = { mode: 'existing', quoteNo: q.quoteNo, status: q.status || 'pending' };
+  if (q.isDraft) {
+    /* A draft carries a provisional id, not a quotation number. Reopening it
+       has to resume it AS a draft: put the pointer back and leave the number
+       empty, or auto-save would stop (it skips numbered quotes) and the next
+       save would stamp "DRAFT-MXDM..." on the document as its number. */
+    State.draftId = q.id;
+    $('printDoc').dataset.quoteNo = '';
+    State.revisionOf = q.revisionOf || '';
+    State.quoteCtx = { mode: 'new' };
+  } else {
+    State.draftId = null;
+    $('printDoc').dataset.quoteNo = q.quoteNo || '';
+    State.revisionOf = q.revisionOf || '';
+    State.quoteCtx = { mode: 'existing', quoteNo: q.quoteNo, status: q.status || 'pending' };
+  }
   renderQuoteContext(); closeModals();
   $('quotePanel').classList.add('open');
 }
@@ -635,7 +728,7 @@ function renderSaved() {
     const opt = (v, l) => `<option value="${v}" ${st === v ? 'selected' : ''}>${l}</option>`;
     return `<div class="quote-card" data-id="${esc(q.id)}">
       <div class="qc-top">
-        <div class="qc-idline"><b>${esc(q.quoteNo || q.id)}</b><span class="qc-badge s-${st}">${statusLabel(st)}</span>${isFollowDue(q) ? `<span class="qc-due">⏰ Follow-up due</span>` : ''}</div>
+        <div class="qc-idline"><b>${q.isDraft ? 'Unsent draft' : esc(q.quoteNo || q.id)}</b>${q.isDraft ? '<span class="qc-draft">Draft</span>' : ''}<span class="qc-badge s-${st}">${statusLabel(st)}</span>${isFollowDue(q) ? `<span class="qc-due">⏰ Follow-up due</span>` : ''}</div>
         <div class="qc-metaline">${esc(q.client || '—')} · ${esc(q.date || '')} · ${fmt(q.total || 0)}</div>
       </div>
       <div class="qc-controls">
@@ -2351,7 +2444,7 @@ async function printQuote() {
   if (!quoteNo) { quoteNo = (await CDATA.nextQuoteNo()).quoteNo; $('printDoc').dataset.quoteNo = quoteNo; }
   const { opts } = await buildInlineOpts(quoteNo);
   const standalone = QuoteDoc.buildStandalone(opts);
-  try { CDATA.saveQuotation(collectQuote(quoteNo)); markSavedContext(quoteNo); } catch (e) {}
+  try { CDATA.saveQuotation(collectQuote(quoteNo)); clearDraft(); markSavedContext(quoteNo); } catch (e) {}
   const blob = new Blob([standalone], { type: 'text/html' });
   const url = URL.createObjectURL(blob);
   const win = window.open(url, '_blank');
@@ -2371,7 +2464,7 @@ async function saveWord() {
   if (!quoteNo) { quoteNo = (await CDATA.nextQuoteNo()).quoteNo; $('printDoc').dataset.quoteNo = quoteNo; }
   const { opts, clientName } = await buildInlineOpts(quoteNo);
   const html = '﻿' + QuoteDoc.buildWordDoc(opts);
-  try { CDATA.saveQuotation(collectQuote(quoteNo)); markSavedContext(quoteNo); } catch (e) {}
+  try { CDATA.saveQuotation(collectQuote(quoteNo)); clearDraft(); markSavedContext(quoteNo); } catch (e) {}
   const fname = safeFileBase(quoteNo, clientName) + '.doc';
   CDATA.downloadBlob(html, fname, 'application/msword');
   alert('Editable Word document downloaded:\n\n' + fname + '\n\nOpen it in Microsoft Word to edit before sending.');
