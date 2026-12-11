@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v42'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v43'; // bump on every deploy so you can confirm you're on the latest
 
 const State = {
   catalog: [],
@@ -40,6 +40,7 @@ async function init() {
     Cloud.onData(() => {
       if ($('customersModal').classList.contains('open')) renderCustomersList($('custSearch').value);
       if ($('savedModal').classList.contains('open')) renderSaved();
+      if ($('customerSheet').classList.contains('open')) renderCustomerSheet();
       if (State.view === 'inventory') { renderInvChips(); renderInventory($('invSearch').value); }
       else if (State.view === 'payments') renderPayments();
       else if (State.view === 'dashboard') renderDashboard();
@@ -318,6 +319,7 @@ function bindUI() {
   $('btnSaveSettings').addEventListener('click', saveSettingsFromModal);
   // Saved quotes modal (event-delegated: the list is re-rendered on every change)
   $('btnSaved').addEventListener('click', openSaved);
+  $('customerSheetBody').addEventListener('click', onCustomerSheetClick);
   $('savedList').addEventListener('click', onSavedClick);
   $('savedList').addEventListener('change', onSavedChange);
   $('savedList').addEventListener('input', onSavedInput);
@@ -350,6 +352,14 @@ function bindUI() {
   $('dashboardBody').addEventListener('pointerleave', onDashLeave, true);
   $('dashboardBody').addEventListener('click', onDashBodyClick);
   $('dashboardBody').addEventListener('input', onDashInput);
+  // A row that behaves like a button has to answer the keyboard like one.
+  $('dashboardBody').addEventListener('keydown', e => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const row = e.target.closest('[data-csclient]');
+    if (!row) return;
+    e.preventDefault();
+    openCustomerSheet(row.dataset.csclient, row);
+  });
   // History
   $('btnHistory').addEventListener('click', openHistory);
   $('btnHistClose').addEventListener('click', closeHistory);
@@ -1547,8 +1557,14 @@ function computeDashboard(range) {
   const byClient = {}, bySku = {}, byCat = {}, byMonth = {}, byDow = [0,0,0,0,0,0,0], byDowN = [0,0,0,0,0,0,0];
   const byDay = {};
   sales.forEach(p => {
-    const client = ((p.customer && p.customer.name) || '-').trim() || '-';
-    const c = byClient[client] || (byClient[client] = { client, revenue: 0, orders: 0 });
+    // Names are retyped on every quote, so "Balaji Pathology Lab" and
+    // "balaji  pathology lab" are one account, not two. Group on the same key
+    // the customer sheet uses, and show the longest spelling seen - the one
+    // most likely to be the full, properly-cased name.
+    const client = ((p.customer && p.customer.name) || '-').trim().replace(/\s+/g, ' ') || '-';
+    const ck = custKey(client) || '-';
+    const c = byClient[ck] || (byClient[ck] = { client, key: ck, revenue: 0, orders: 0 });
+    if (nameScore(client) > nameScore(c.client)) c.client = client;
     c.revenue += Number(p.net_total) || 0; c.orders++;
 
     const m = (p.date_iso || '').slice(0, 7);
@@ -1998,7 +2014,9 @@ function renderDashboard() {
       <div class="bx-head"><h3>Customers</h3><span class="bx-sub">${d.clients.length} in this period</span></div>
       ${d.clients.length ? `<table class="dash-table"><tbody>${
         (State.dashAllClients ? d.clients : d.clients.slice(0, 5)).map(c =>
-          `<tr><td>${esc(c.client)}</td><td class="dash-n">${c.orders}</td>
+          `<tr class="clickable" data-csclient="${esc(c.client)}" tabindex="0" role="button"
+             title="See every quotation, sale and payment for ${esc(c.client)}">
+           <td>${esc(c.client)}</td><td class="dash-n">${c.orders}</td>
            <td class="dash-r">${fmt(c.revenue)}</td></tr>`).join('')}</tbody></table>
         ${d.clients.length > 5 ? `<button class="linkish" id="dashMoreClients">${
           State.dashAllClients ? 'Show fewer' : `Show all ${d.clients.length}`}</button>` : ''}`
@@ -2039,6 +2057,9 @@ function onDashRangeClick(e) {
 }
 
 function onDashBodyClick(e) {
+  const cust = e.target.closest('[data-csclient]');
+  if (cust) { openCustomerSheet(cust.dataset.csclient, cust); return; }
+
   const nav = e.target.closest('[data-cal]');
   if (nav) {
     const [y, m] = State.dashCal.split('-').map(Number);
@@ -2188,7 +2209,23 @@ function exportDashboardPDF() {
    truth: the amount comes from the purchase, and paid / part paid / unpaid is
    derived from the receipts, so a status can never drift from the money. */
 
-function openPayments() { setView('payments'); }
+/* The id is optional: the topbar passes an Event, a hand-off from elsewhere
+   passes the sale to land on. */
+function openPayments(focusId) {
+  setView('payments');
+  if (typeof focusId === 'string' && focusId) focusPayCard(focusId);
+}
+
+function focusPayCard(id) {
+  const el = document.querySelector('#paymentsList [data-pid="' + String(id).replace(/"/g, '') + '"]');
+  if (!el) return;
+  const still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  el.scrollIntoView({ block: 'center', behavior: still ? 'auto' : 'smooth' });
+  el.classList.add('pay-focus');
+  setTimeout(() => el.classList.remove('pay-focus'), 1800);
+  const amt = el.querySelector('[data-payamt]');
+  if (amt) amt.focus({ preventScroll: true });
+}
 
 function closePayments() { setView('catalog'); }
 
@@ -2745,3 +2782,312 @@ if ('serviceWorker' in navigator) {
 }
 
 init();
+
+/* ===================== CUSTOMER HISTORY SHEET =====================
+   Tapping a customer on the dashboard opens their whole dealing history:
+   every quotation sent, every sale recorded off those quotations, and every
+   payment taken against them. Read-only by design - it answers "where do we
+   stand with this account", and the buttons hand off to the screens that
+   actually change things. */
+
+/* Names are typed by hand on every quote, so "Balaji Pathology  Lab" and
+   "balaji pathology lab" are the same account. Purchases already store this
+   normalisation as customerId; derive it the same way for quotes. */
+const custKey = (s) => String(s == null ? '' : s).trim().toLowerCase().replace(/\s+/g, ' ');
+
+/* When the same account was typed several ways, show the one that looks like
+   it was written with care: properly capitalised first, longer second. */
+function nameScore(s) {
+  const caps = (String(s).match(/[A-Z]/g) || []).length;
+  return caps * 1000 + String(s).length;
+}
+
+function customerHistory(name) {
+  const key = custKey(name);
+
+  const quotes = CDATA.listQuotations()
+    .filter(q => custKey(q.client) === key)
+    .sort((a, b) => String(b.dateISO || '').localeCompare(String(a.dateISO || '')));
+
+  const sales = CDATA.listPurchases()
+    .filter(p => p.status !== 'cancelled'
+      && custKey(p.customerId || (p.customer && p.customer.name) || '') === key)
+    .sort((a, b) => String(b.date_iso || '').localeCompare(String(a.date_iso || '')));
+
+  const payments = [];
+  sales.forEach(s => (s.payments || []).forEach(pay => payments.push({
+    id: pay.id, iso: pay.date || '', amount: Number(pay.amount) || 0,
+    method: pay.method || '', note: pay.note || '',
+    ref: s.purchaseNo || '', saleId: s.id,
+  })));
+  payments.sort((a, b) => String(b.iso).localeCompare(String(a.iso)));
+
+  const today = CDATA.isoToday();
+  const gross = sales.reduce((n, s) => n + (Number(s.total_amount) || 0), 0);
+  const net = sales.reduce((n, s) => n + (Number(s.net_total) || 0), 0);
+  const paid = sales.reduce((n, s) => n + Math.min(CDATA.paidTotal(s), Number(s.total_amount) || 0), 0);
+  const outstanding = sales.reduce((n, s) => n + CDATA.outstandingOf(s), 0);
+  const overdue = sales.filter(s => CDATA.isPaymentOverdue(s, today));
+
+  // Converted from the data, not from the status anyone remembered to set:
+  // a quotation counts as converted when a sale was actually recorded off it.
+  const soldQuoteIds = new Set(sales.map(s => s.quoteId).filter(Boolean));
+  const converted = quotes.filter(q => soldQuoteIds.has(q.id)).length;
+  const quotedValue = quotes.reduce((n, q) => n + (Number(q.total) || 0), 0);
+
+  // The display name and contact details come from the most recent document,
+  // which is the most likely to be right.
+  const latest = sales[0] || null;
+  const contact = (latest && latest.customer)
+    || (quotes[0] ? (CDATA.getQuotation(quotes[0].id) || {}).client : null) || {};
+  // The same account may have been typed several ways; show the best-written
+  // of them, not just whichever document happened to be most recent.
+  const display = []
+    .concat(sales.map(x => (x.customer && x.customer.name) || ''))
+    .concat(quotes.map(x => x.client || ''))
+    .concat([contact.name || '', name || ''])
+    .map(x => String(x).trim().replace(/\s+/g, ' '))
+    .filter(Boolean)
+    .sort((x, y) => nameScore(y) - nameScore(x))[0] || String(name || '');
+
+  const dates = sales.map(s => s.date_iso).filter(Boolean).sort();
+
+  const events = []
+    .concat(quotes.map(q => ({ kind: 'quote', iso: q.dateISO || '', data: q })))
+    .concat(sales.map(s => ({ kind: 'sale', iso: s.date_iso || '', data: s })))
+    .concat(payments.map(p => ({ kind: 'payment', iso: p.iso || '', data: p })))
+    .sort((a, b) => String(b.iso).localeCompare(String(a.iso)));
+
+  return {
+    key, display, contact, quotes, sales, payments, events,
+    gross, net, paid, outstanding, quotedValue, converted,
+    overdueCount: overdue.length,
+    overdueAmt: overdue.reduce((n, s) => n + CDATA.outstandingOf(s), 0),
+    firstISO: dates[0] || '', lastISO: dates[dates.length - 1] || '',
+    avgOrder: sales.length ? gross / sales.length : 0,
+  };
+}
+
+/* The sheet grows out of the row that was tapped rather than the middle of
+   the screen, so the link between what was pressed and what appeared is
+   obvious. The origin is read from the row's position at click time. */
+function openCustomerSheet(name, originEl) {
+  State.custSheet = { name: String(name || ''), tab: 'all', open: {} };
+  const sheet = document.querySelector('#customerSheet .cs-sheet');
+  if (sheet) {
+    if (originEl && originEl.getBoundingClientRect) {
+      const r = originEl.getBoundingClientRect();
+      sheet.style.setProperty('--ox', (r.left + r.width / 2) + 'px');
+      sheet.style.setProperty('--oy', (r.top + r.height / 2) + 'px');
+    } else {
+      sheet.style.removeProperty('--ox'); sheet.style.removeProperty('--oy');
+    }
+  }
+  $('customerSheet').classList.add('open');
+  renderCustomerSheet();
+  const close = document.querySelector('#customerSheet .close');
+  if (close) close.focus();
+}
+
+function renderCustomerSheet() {
+  const st = State.custSheet;
+  if (!st) return;
+  const h = customerHistory(st.name);
+  const box = $('customerSheetBody');
+  if (!box) return;
+
+  $('csName').textContent = h.display || '—';
+  $('csName').title = h.display || '';
+  const bits = [];
+  if (h.contact.contact) bits.push(esc(h.contact.contact));
+  if (h.contact.phone) bits.push(esc(h.contact.phone));
+  if (h.contact.email) bits.push(esc(h.contact.email));
+  if (h.firstISO) {
+    bits.push('Customer since ' + esc(CDATA.displayDate(h.firstISO) || h.firstISO));
+  }
+  $('csSub').innerHTML = bits.join(' · ')
+    || (h.quotes.length ? 'Quoted, nothing bought yet.' : 'No history yet.');
+  $('csSub').title = $('csSub').textContent;
+
+  const stat = (label, value, cls) =>
+    `<div class="cs-stat ${cls || ''}"><b>${value}</b><span>${label}</span></div>`;
+
+  const conv = h.quotes.length
+    ? Math.round((h.converted / h.quotes.length) * 100) + '%' : '—';
+
+  const stats = `<div class="cs-stats">
+    ${stat('Order value', fmt(h.gross))}
+    ${stat(h.sales.length === 1 ? 'Order' : 'Orders', h.sales.length)}
+    ${stat('Quotes converted', conv)}
+    ${stat('Outstanding', fmt(h.outstanding), h.outstanding > 0.005 ? 'warn' : 'good')}
+  </div>`;
+
+  const seg = (key, label, n) =>
+    `<button data-cstab="${key}" class="${st.tab === key ? 'active' : ''}">${label}${
+      n == null ? '' : `<span class="cs-segn">${n}</span>`}</button>`;
+  const segs = `<div class="cs-seg" role="tablist">
+    ${seg('all', 'Timeline')}${seg('quotes', 'Quotes', h.quotes.length)}
+    ${seg('sales', 'Sales', h.sales.length)}${seg('payments', 'Payments', h.payments.length)}
+  </div>`;
+
+  let rows;
+  if (st.tab === 'quotes') rows = h.quotes.map(q => quoteRowHTML(q));
+  else if (st.tab === 'sales') rows = h.sales.map(s => saleRowHTML(s, st));
+  else if (st.tab === 'payments') rows = h.payments.map(p => payRowHTML(p));
+  else rows = h.events.map(ev => ev.kind === 'quote' ? quoteRowHTML(ev.data, true)
+    : ev.kind === 'sale' ? saleRowHTML(ev.data, st, true) : payRowHTML(ev.data, true));
+
+  const empty = { all: 'Nothing recorded for this customer yet.',
+    quotes: 'No quotations saved for this customer.',
+    sales: 'No sales recorded for this customer yet.',
+    payments: 'No payments taken from this customer yet.' }[st.tab];
+
+  const note = h.overdueCount
+    ? `<p class="cs-none" style="color:var(--primary);font-weight:700;margin:0">⏰ ${
+        h.overdueCount} ${h.overdueCount === 1 ? 'sale is' : 'sales are'} past the due date — ${
+        fmt(h.overdueAmt)} overdue.</p>` : '';
+
+  const foot = `<p class="cs-none" style="margin:2px 0 0">${
+    h.quotes.length} quotation${h.quotes.length === 1 ? '' : 's'} worth ${fmt(h.quotedValue)} ·
+    ${fmt(h.net)} net of GST billed · ${fmt(h.paid)} collected${
+    h.sales.length > 1 ? ` · ${fmt(h.avgOrder)} average order` : ''}.</p>`;
+
+  box.innerHTML = stats + segs + note
+    + `<div class="cs-group">${rows.length ? rows.join('') : `<p class="cs-none">${empty}</p>`}</div>`
+    + (h.sales.length || h.quotes.length ? foot : '');
+
+  // A row the operator had already expanded stays expanded across a re-render,
+  // and gets there without replaying the animation.
+  box.querySelectorAll('.cs-row.open .cs-items').forEach(el => { el.style.height = 'auto'; });
+}
+
+function quoteRowHTML(q, showKind) {
+  const st = q.status || 'pending';
+  const cls = st === 'won' ? 't-paid' : st === 'lost' ? 't-due' : st === 'partial' ? 't-part' : '';
+  return `<div class="cs-row k-quote">
+    <div class="cs-rowtop">
+      <div class="cs-rowid">${showKind ? '<span class="cs-tag t-quote">Quotation</span>' : ''}
+        ${q.isDraft ? '<span class="cs-tag t-draft">Draft</span>' : esc(q.quoteNo || q.id)}
+        <span class="cs-tag ${cls}">${statusLabel(st)}</span></div>
+      <div class="cs-amt">${fmt(q.total || 0)}</div>
+    </div>
+    <div class="cs-rowmeta">${esc(q.date || CDATA.displayDate(q.dateISO) || '')}${
+      q.followUp ? ' · follow up ' + esc(CDATA.displayDate(q.followUp) || q.followUp) : ''}</div>
+    <div class="cs-acts"><button class="cs-btn" data-csopenquote="${esc(q.id)}">Open quotation</button></div>
+  </div>`;
+}
+
+function saleRowHTML(s, st, showKind) {
+  const paid = CDATA.paidTotal(s);
+  const owed = CDATA.outstandingOf(s);
+  const over = CDATA.isPaymentOverdue(s, CDATA.isoToday());
+  const tag = owed <= 0.005 ? '<span class="cs-tag t-paid">Paid</span>'
+    : paid > 0.005 ? '<span class="cs-tag t-part">Part paid</span>'
+    : `<span class="cs-tag ${over ? 't-due' : ''}">${over ? 'Overdue' : 'Unpaid'}</span>`;
+  const items = (s.items || []).map(l => {
+    const unit = Number(l.unit_price_net) || 0;
+    const qty = Number(l.qty) || 0;
+    return `<tr><td>${esc(l.name || l.sku || '')}<br><span style="color:var(--sub)">${
+      esc(l.sku || '')}</span></td>
+      <td class="n c-qty">${qty}</td><td class="n c-unit">${fmt(unit)}</td>
+      <td class="n c-line">${fmt(unit * qty)}</td></tr>`;
+  }).join('');
+  const open = st && st.open && st.open[s.id];
+  return `<div class="cs-row k-sale ${open ? 'open' : ''}" data-csrow="${esc(s.id)}">
+    <div class="cs-rowtop">
+      <div class="cs-rowid">${showKind ? '<span class="cs-tag t-sale">Sale</span>' : ''}
+        ${esc(s.purchaseNo || s.id)}${tag}</div>
+      <div class="cs-amt">${fmt(s.total_amount || 0)}</div>
+    </div>
+    <div class="cs-rowmeta">${esc(s.date_display || CDATA.displayDate(s.date_iso) || '')}${
+      s.quoteNo ? ' · from ' + esc(s.quoteNo) : ''} · ${fmt(s.net_total || 0)} net + ${
+      fmt(s.gst_total || 0)} GST${Number(s.shipping_cost) ? ' + ' + fmt(s.shipping_cost) + ' freight' : ''}${
+      owed > 0.005 ? ` · <b style="color:var(--primary)">${fmt(owed)} due${
+        s.due_date ? ' by ' + esc(CDATA.displayDate(s.due_date) || s.due_date) : ''}</b>` : ''}</div>
+    ${items ? `<button class="cs-disc" data-cstoggle="${esc(s.id)}"
+        aria-expanded="${open ? 'true' : 'false'}"><span class="cs-chev">›</span>${
+        (s.items || []).length} item${(s.items || []).length === 1 ? '' : 's'}</button>
+      <div class="cs-items"><div class="cs-itemsinner"><table class="cs-itable">
+        <thead><tr><th>Item</th><th class="n c-qty">Qty</th><th class="n c-unit">Unit</th>
+        <th class="n c-line">Line</th></tr></thead><tbody>${items}</tbody></table>
+      </div></div>` : ''}
+    <div class="cs-acts">
+      <button class="cs-btn" data-cseditsale="${esc(s.id)}">Edit sale</button>
+      ${owed > 0.005 ? '<button class="cs-btn primary" data-cspay="' + esc(s.id) + '">Record payment</button>' : ''}
+    </div>
+  </div>`;
+}
+
+function payRowHTML(p, showKind) {
+  return `<div class="cs-row k-payment">
+    <div class="cs-rowtop">
+      <div class="cs-rowid">${showKind ? '<span class="cs-tag t-payment">Payment</span>' : ''}
+        ${esc(p.ref || '')}${p.method ? `<span class="cs-tag">${esc(p.method)}</span>` : ''}</div>
+      <div class="cs-amt" style="color:#1F7A4D">+${fmt(p.amount)}</div>
+    </div>
+    <div class="cs-rowmeta">${esc(CDATA.displayDate(p.iso) || p.iso || '')}${
+      p.note ? ' · ' + esc(p.note) : ''}</div>
+  </div>`;
+}
+
+/* Animate from whatever height is on screen right now to the height the
+   content actually settles at, so a toggle mid-movement continues smoothly
+   instead of snapping. The target is measured with the clip lifted: measuring
+   it while the panel is collapsed reads a stale table layout and the panel
+   stops short. WAAPI rather than a CSS transition, because cancelling a
+   half-finished run is explicit here and transitionend is not. */
+function reduceMotion() {
+  return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
+function slideDisclosure(el, open) {
+  if (!el || !el.firstElementChild) return;
+  if (el._discAnim) { el._discAnim.cancel(); el._discAnim = null; }
+
+  const from = el.getBoundingClientRect().height;
+  el.style.height = 'auto';
+  const natural = el.getBoundingClientRect().height;
+  el.style.height = from + 'px';
+  const to = open ? natural : 0;
+
+  if (reduceMotion() || !el.animate) { el.style.height = open ? 'auto' : '0px'; return; }
+
+  const a = el.animate([{ height: from + 'px' }, { height: to + 'px' }],
+    { duration: 300, easing: 'cubic-bezier(.32,.72,0,1)' });
+  el._discAnim = a;
+  a.finished.then(() => {
+    if (el._discAnim !== a) return;        // a later toggle already took over
+    el._discAnim = null;
+    el.style.height = open ? 'auto' : '0px';
+  }).catch(() => {});
+}
+
+function onCustomerSheetClick(e) {
+  const tab = e.target.closest('[data-cstab]');
+  if (tab) { State.custSheet.tab = tab.dataset.cstab; renderCustomerSheet(); return; }
+
+  const tog = e.target.closest('[data-cstoggle]');
+  if (tog) {
+    const id = tog.dataset.cstoggle;
+    const o = State.custSheet.open;
+    o[id] = !o[id];
+    // Toggle the class in place rather than re-rendering, so the disclosure
+    // animates instead of being replaced mid-movement.
+    const row = tog.closest('[data-csrow]');
+    if (row) {
+      row.classList.toggle('open', !!o[id]);
+      tog.setAttribute('aria-expanded', o[id] ? 'true' : 'false');
+      slideDisclosure(row.querySelector('.cs-items'), !!o[id]);
+    }
+    return;
+  }
+
+  const oq = e.target.closest('[data-csopenquote]');
+  if (oq) { closeModals(); loadQuote(oq.dataset.csopenquote); return; }
+
+  const es = e.target.closest('[data-cseditsale]');
+  if (es) { closeModals(); openPurchaseEdit(es.dataset.cseditsale); return; }
+
+  const pp = e.target.closest('[data-cspay]');
+  if (pp) { closeModals(); openPayments(pp.dataset.cspay); return; }
+}

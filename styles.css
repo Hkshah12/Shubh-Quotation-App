@@ -802,3 +802,187 @@ body.pay-mode #paymentsView { display: flex; grid-column: 1 / -1; }
   .mcb-cta { background: #fff; color: var(--primary); padding: 7px 12px; border-radius: 8px; font-size: 13px; font-weight: 800; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* ===================== CUSTOMER HISTORY SHEET =====================
+   A modal task, so it gets a dimming scrim; the sheet itself materialises
+   from the row that was tapped (origin set per-click from JS) rather than
+   from the middle of the screen, so the spatial link to the source holds.
+   Curve is the same critically damped bezier the rest of the app uses. */
+.cs-backdrop { background: rgba(26,20,16,.42); backdrop-filter: blur(3px) saturate(120%);
+  -webkit-backdrop-filter: blur(3px) saturate(120%); padding: 16px; }
+.cs-backdrop.open { animation: csFade .22s ease both; }
+@keyframes csFade { from { opacity: 0 } to { opacity: 1 } }
+
+.cs-sheet { width: min(780px, 100%); max-height: min(86vh, 860px);
+  display: flex; flex-direction: column; overflow: hidden;
+  border-radius: 20px; background: var(--cream);
+  transform-origin: var(--ox, 50%) var(--oy, 50%);
+  box-shadow: 0 32px 70px rgba(90,30,15,.26), 0 2px 8px rgba(90,30,15,.12); }
+.cs-backdrop.open .cs-sheet { animation: csIn .42s cubic-bezier(.32,.72,0,1) both; }
+@keyframes csIn {
+  from { opacity: 0; transform: scale(.90) translateY(14px); filter: blur(6px); }
+  to   { opacity: 1; transform: none; filter: blur(0); }
+}
+
+/* Translucent chrome with content running under it, not an opaque strip. */
+.cs-header { position: sticky; top: 0; z-index: 3; display: flex; align-items: flex-start;
+  justify-content: space-between; gap: 12px; padding: 18px 22px 14px;
+  background: rgba(255,252,240,.78); backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  border-bottom: none; flex-shrink: 0; }
+.cs-titlewrap { min-width: 0; }
+/* Large text reads too loose at default tracking, so it tightens as it grows. */
+/* A hospital's full registered name can run past 100 characters. Clamp the
+   sticky header so it cannot eat the phone screen; the full text is on the
+   element's title and on every document below. */
+.cs-sheet h2 { margin: 0; font-size: 23px; line-height: 1.12; letter-spacing: -.021em;
+  font-weight: 800; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3; overflow: hidden; }
+.cs-sub { margin: 4px 0 0; font-size: 12.5px; line-height: 1.45; color: var(--sub);
+  letter-spacing: .005em; overflow-wrap: anywhere; display: -webkit-box;
+  -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.cs-sheet .close { font-size: 26px; line-height: 1; flex-shrink: 0; width: 34px; height: 34px;
+  border-radius: 50%; display: grid; place-items: center; color: var(--sub);
+  transition: background .14s ease, transform .14s cubic-bezier(.32,.72,0,1); }
+.cs-sheet .close:hover { background: var(--muted); }
+.cs-sheet .close:active { transform: scale(.9); }
+
+.cs-content { padding: 0 22px 22px; gap: 16px; overflow-y: auto; flex: 1 1 auto;
+  /* Fade where the scrolling list meets the floating header, instead of a rule. */
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 12px);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 12px); }
+
+/* ---- summary strip ---- */
+.cs-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.cs-stat { background: var(--card); border: 1px solid var(--border); border-radius: 13px;
+  padding: 11px 12px; min-width: 0; }
+.cs-stat b { display: block; font-size: 17px; font-weight: 800; letter-spacing: -.016em;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.cs-stat span { display: block; font-size: 10.5px; text-transform: uppercase;
+  letter-spacing: .07em; color: var(--sub); font-weight: 700; margin-top: 3px; }
+.cs-stat.warn b { color: var(--primary); }
+.cs-stat.good b { color: #1F7A4D; }
+
+/* ---- segmented control ---- */
+.cs-seg { display: flex; gap: 2px; background: var(--muted); border-radius: 11px; padding: 3px; }
+.cs-seg button { flex: 1 1 0; min-width: 0; border: none; background: transparent;
+  border-radius: 9px; padding: 7px 6px; font-size: 12.5px; font-weight: 700; color: var(--sub);
+  cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  transition: background .18s cubic-bezier(.32,.72,0,1), color .18s ease,
+              box-shadow .18s ease, transform .12s cubic-bezier(.32,.72,0,1); }
+.cs-seg button:active { transform: scale(.96); }
+.cs-seg button.active { background: var(--card); color: var(--fg);
+  box-shadow: 0 1px 3px rgba(90,40,20,.14); }
+.cs-seg .cs-segn { font-variant-numeric: tabular-nums; opacity: .62; margin-left: 3px; }
+
+/* ---- event rows ---- */
+.cs-group { margin: 0; }
+.cs-grouphead { font-size: 10.5px; text-transform: uppercase; letter-spacing: .08em;
+  color: var(--sub); font-weight: 800; margin: 2px 0 7px; }
+.cs-row { background: var(--card); border: 1px solid var(--border); border-radius: 13px;
+  padding: 11px 13px; margin-bottom: 8px;
+  transition: box-shadow .18s cubic-bezier(.32,.72,0,1), border-color .18s ease; }
+.cs-row:last-child { margin-bottom: 0; }
+.cs-row.k-sale { border-left: 3px solid var(--primary); }
+.cs-row.k-quote { border-left: 3px solid var(--gold); }
+.cs-row.k-payment { border-left: 3px solid #1F7A4D; }
+.cs-rowtop { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.cs-rowid { display: flex; align-items: center; gap: 7px; min-width: 0; flex-wrap: wrap;
+  font-weight: 800; font-size: 13px; letter-spacing: -.006em; }
+.cs-amt { font-weight: 800; font-size: 14px; font-variant-numeric: tabular-nums;
+  white-space: nowrap; flex-shrink: 0; }
+.cs-rowmeta { margin-top: 3px; font-size: 12px; color: var(--sub); overflow-wrap: anywhere; }
+.cs-tag { font-size: 10px; font-weight: 800; letter-spacing: .05em; text-transform: uppercase;
+  padding: 2px 7px; border-radius: 999px; background: var(--muted); color: var(--sub);
+  flex-shrink: 0; white-space: nowrap; }
+.cs-tag.t-quote { background: #FBF0DA; color: #8A6412; }
+.cs-tag.t-sale { background: #FBE3E3; color: var(--primary-600); }
+.cs-tag.t-payment { background: #E2F2E8; color: #1F7A4D; }
+.cs-tag.t-paid { background: #E2F2E8; color: #1F7A4D; }
+.cs-tag.t-due { background: #FBE3E3; color: var(--primary-600); }
+.cs-tag.t-part { background: #FBF0DA; color: #8A6412; }
+.cs-tag.t-draft { background: var(--muted); color: var(--sub); }
+
+/* Disclosure for the line items of a sale. Animating grid rows keeps the
+   open and close on the same path, so it reads as one movement both ways. */
+.cs-disc { margin-top: 8px; border: none; background: none; padding: 0; cursor: pointer;
+  font-size: 12px; font-weight: 700; color: var(--primary); display: flex; align-items: center; gap: 5px; }
+.cs-disc .cs-chev { transition: transform .26s cubic-bezier(.32,.72,0,1); display: inline-block; }
+.cs-row.open .cs-disc .cs-chev { transform: rotate(90deg); }
+/* Height is driven from JS, always starting from the live measured value so
+   a toggle mid-flight picks up where the last one left off instead of
+   jumping. A grid-template-rows 0fr/1fr transition was tried first: it opens
+   but will not collapse here, the track falls back to its content height. */
+.cs-items { height: 0; overflow: hidden; }
+.cs-itemsinner { min-height: 0; }
+.cs-itable { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px;
+  table-layout: fixed; }
+.cs-itable th { text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: .06em;
+  color: var(--sub); padding: 4px 5px; border-bottom: 1px solid var(--border); font-weight: 800; }
+.cs-itable td { padding: 5px; border-bottom: 1px solid var(--border); vertical-align: top;
+  overflow-wrap: anywhere; }
+.cs-itable tr:last-child td { border-bottom: none; }
+.cs-itable .n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cs-itable .c-qty { width: 52px; }
+.cs-itable .c-unit { width: 92px; }
+.cs-itable .c-line { width: 100px; }
+.cs-none { color: var(--sub); font-size: 13px; margin: 10px 0; }
+
+.cs-acts { display: flex; gap: 7px; flex-wrap: wrap; margin-top: 9px; }
+.cs-btn { border: 1px solid var(--border-strong); background: var(--card); color: var(--fg);
+  border-radius: 9px; padding: 6px 11px; font-size: 12px; font-weight: 700; cursor: pointer;
+  transition: background .14s ease, transform .12s cubic-bezier(.32,.72,0,1); }
+.cs-btn:hover { background: var(--muted); }
+.cs-btn:active { transform: scale(.96); }
+.cs-btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+
+/* Rows in the dashboard Customers card are now a way in, so they say so. */
+.dash-table tr.clickable { cursor: pointer; }
+.dash-table tr.clickable td:first-child { position: relative; }
+.dash-table tr.clickable:active td { background: var(--border); }
+.dash-table tr.clickable td:last-child::after { content: '›'; color: var(--sub);
+  margin-left: 6px; font-weight: 700;
+  transition: transform .16s cubic-bezier(.32,.72,0,1), color .16s ease; display: inline-block; }
+.dash-table tr.clickable:hover td:last-child::after { transform: translateX(2px); color: var(--fg); }
+
+@media (max-width: 640px) {
+  .cs-stats { grid-template-columns: repeat(2, 1fr); }
+  .cs-sheet { max-height: 92vh; border-radius: 18px; }
+  .cs-header { padding: 15px 16px 12px; }
+  .cs-content { padding: 0 16px 18px; }
+  .cs-seg button { font-size: 11.5px; padding: 7px 4px; }
+}
+/* Four labels will not fit one phone-width row without truncating the last
+   one, so they go two-up rather than being cut off. */
+@media (max-width: 430px) {
+  .cs-seg { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; }
+  .cs-seg button { font-size: 12px; padding: 8px 4px; }
+}
+
+/* Reduced motion keeps the feedback but drops the travel. */
+@media (prefers-reduced-motion: reduce) {
+  .cs-backdrop.open, .cs-backdrop.open .cs-sheet { animation: csFade .18s ease both; }
+  .cs-disc .cs-chev { transition: none; }
+  .cs-seg button, .cs-btn, .cs-sheet .close { transition: color .12s ease, background .12s ease; }
+  .cs-seg button:active, .cs-btn:active, .cs-sheet .close:active { transform: none; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .cs-backdrop { background: rgba(26,20,16,.6); backdrop-filter: none; -webkit-backdrop-filter: none; }
+  .cs-header { background: var(--cream); backdrop-filter: none; -webkit-backdrop-filter: none;
+    border-bottom: 1px solid var(--border); }
+  .cs-content { -webkit-mask-image: none; mask-image: none; }
+}
+@media (prefers-contrast: more) {
+  .cs-header { background: var(--cream); backdrop-filter: none; -webkit-backdrop-filter: none;
+    border-bottom: 1px solid var(--border-strong); }
+  .cs-row { border-color: var(--border-strong); }
+}
+
+/* Landing on a specific sale from the customer sheet: say which one. */
+.pay-card.pay-focus { animation: payFocus 1.8s cubic-bezier(.32,.72,0,1) both;
+  border-color: var(--primary); }
+@keyframes payFocus {
+  0%, 60% { box-shadow: 0 0 0 3px rgba(192,0,0,.22); }
+  100% { box-shadow: 0 0 0 0 rgba(192,0,0,0); }
+}
+@media (prefers-reduced-motion: reduce) { .pay-card.pay-focus { animation: none; } }

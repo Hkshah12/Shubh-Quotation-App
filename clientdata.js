@@ -701,7 +701,7 @@
       recordedBy: (extra && extra.by) || '',
       // Money owed, kept on the sale itself because that is where the amount
       // lives. Default terms are 30 days and the date is editable per sale.
-      due_date: isoFrom(null, Date.now() + PAYMENT_TERMS_DAYS * 86400000) || '',
+      due_date: isoFrom(null, today.getTime() + PAYMENT_TERMS_DAYS * 86400000) || '',
       payments: [],
       amount_paid: 0,
       payment_status: 'unpaid',
