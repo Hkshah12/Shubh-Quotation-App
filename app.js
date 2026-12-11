@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v40'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v41'; // bump on every deploy so you can confirm you're on the latest
 
 const State = {
   catalog: [],
@@ -620,6 +620,10 @@ function loadQuote(id) {
     State.quoteCtx = { mode: 'existing', quoteNo: q.quoteNo, status: q.status || 'pending' };
   }
   renderQuoteContext(); closeModals();
+  // Whatever tab you were on, editing happens on the catalogue page. Without
+  // this the quote loads into an editor that body.dash-mode (or pay-/inv-)
+  // is hiding, so the work is there but invisible.
+  setView('catalog');
   $('quotePanel').classList.add('open');
 }
 
@@ -633,6 +637,10 @@ function reviseQuote(id) {
   State.revisionOf = baseQuoteNo(q.quoteNo);
   State.quoteCtx = { mode: 'revision', quoteNo: newNo, sourceNo: q.quoteNo };
   renderQuoteContext(); closeModals();
+  // Whatever tab you were on, editing happens on the catalogue page. Without
+  // this the quote loads into an editor that body.dash-mode (or pay-/inv-)
+  // is hiding, so the work is there but invisible.
+  setView('catalog');
   $('quotePanel').classList.add('open');
 }
 
@@ -645,6 +653,10 @@ function duplicateQuote(id) {
   State.revisionOf = '';
   State.quoteCtx = { mode: 'duplicate', sourceNo: q.quoteNo };
   renderQuoteContext(); closeModals();
+  // Whatever tab you were on, editing happens on the catalogue page. Without
+  // this the quote loads into an editor that body.dash-mode (or pay-/inv-)
+  // is hiding, so the work is there but invisible.
+  setView('catalog');
   $('quotePanel').classList.add('open');
 }
 
@@ -797,7 +809,23 @@ function onSavedChange(e) {
   }
 }
 /* ----- Record purchase: which quoted lines did the customer actually buy? ----- */
+/* Re-open a recorded purchase for correction. The modal is the same one used
+   to record it; only the pre-filled values and the save path differ. */
+function openPurchaseEdit(purchaseId) {
+  const p = CDATA.listPurchases().find(x => x.id === purchaseId);
+  if (!p) return alert('That purchase could not be found.');
+  if (!CDATA.getQuotation(p.quoteId)) {
+    return alert('The quotation behind this purchase has been deleted, so it cannot be re-edited.');
+  }
+  State.purchaseQuoteId = p.quoteId;
+  State.editingPurchaseId = purchaseId;
+  closeModals();
+  renderPurchase();
+  $('purchaseModal').classList.add('open');
+}
+
 function openPurchase(quoteId) {
+  State.editingPurchaseId = null;   // a fresh record, not a correction
   const q = CDATA.getQuotation(quoteId);
   if (!q) return alert('That quotation could not be found.');
   State.purchaseQuoteId = quoteId;
@@ -809,7 +837,13 @@ function openPurchase(quoteId) {
 function renderPurchase() {
   const q = CDATA.getQuotation(State.purchaseQuoteId);
   if (!q) return;
-  const already = CDATA.purchasedQtyByLine(q.id);
+  const editing = State.editingPurchaseId
+    ? CDATA.listPurchases().find(x => x.id === State.editingPurchaseId) : null;
+  // When correcting a purchase, its own quantities are not "already taken".
+  const already = CDATA.purchasedQtyByLine(q.id, editing ? editing.id : null);
+  // What this purchase currently records, keyed by quotation line.
+  const prev = {};
+  if (editing) (editing.items || []).forEach(l => { prev[l.line] = l; });
   const items = q.items || [];
   const gstPct = (q.gst && q.gst.enabled) ? (Number(q.gst.percent) || 0) : 0;
 
@@ -821,10 +855,11 @@ function renderPurchase() {
     const bought = already[i] || 0;
     const quoted = Number(it.qty) || 0;
     const remaining = Math.max(quoted - bought, 0);
-    const done = remaining <= 0;
+    const was = prev[i];
+    const done = remaining <= 0 && !was;
     const quotedNet = netUnits[i] || 0;
     return `<tr class="${done ? 'pl-done' : ''}">
-      <td><input type="checkbox" data-pick="${i}" ${done ? 'disabled' : ''}/></td>
+      <td><input type="checkbox" data-pick="${i}" ${done ? 'disabled' : ''} ${was ? 'checked' : ''}/></td>
       <td>
         <div class="pl-name">${esc(it.name || '')}</div>
         <div class="pl-sku">List ${fmt(Number(it.price) || 0)}${(Number(it.disc) || 0) ? ` · ${it.disc}% off` : ''} · quoted ${fmt(quotedNet)}/unit</div>
@@ -832,17 +867,29 @@ function renderPurchase() {
       <td class="pl-qty">
         ${done
           ? '<span class="pl-tag">All recorded</span>'
-          : `<input type="number" min="1" max="${remaining}" value="${remaining}" data-qty="${i}"/>
+          : `<input type="number" min="1" max="${remaining}" value="${was ? was.qty : remaining}" data-qty="${i}"/>
              <span class="pl-of">of ${quoted}${bought ? ` (${bought} done)` : ''}</span>`}
       </td>
-      <td><input type="number" min="0" step="0.01" placeholder="what we paid" data-cost="${i}" ${done ? 'disabled' : ''}/></td>
-      <td><input type="number" min="0" step="0.01" value="${quotedNet ? quotedNet.toFixed(2) : ''}" data-sell="${i}" ${done ? 'disabled' : ''}/></td>
+      <td><input type="number" min="0" step="0.01" placeholder="what we paid" data-cost="${i}"
+            value="${was && was.unit_cost !== null && was.unit_cost !== undefined ? was.unit_cost : ''}" ${done ? 'disabled' : ''}/></td>
+      <td><input type="number" min="0" step="0.01" data-sell="${i}" ${done ? 'disabled' : ''}
+            value="${was ? Number(was.unit_price_net).toFixed(2) : (quotedNet ? quotedNet.toFixed(2) : '')}"/></td>
     </tr>`;
   }).join('');
+
+  // Say which job this is. Opening a correction under a heading that reads
+  // "Record purchase" invites the reader to think they are creating a second
+  // sale against the same quotation.
+  const title = $('purchaseTitle'), saveBtn = $('btnSavePurchase');
+  if (title) title.textContent = editing ? 'Edit recorded purchase' : 'Record purchase';
+  if (saveBtn) saveBtn.textContent = editing ? 'Save changes' : 'Record purchase';
 
   $('purchaseBody').innerHTML = `
     <div class="pl-head">
       <div><b>${esc(q.quoteNo || q.id)}</b> · ${esc((q.client && q.client.name) || '—')}</div>
+      ${editing ? `<div class="pl-editing">Correcting <b>${esc(editing.purchaseNo || editing.id)}</b>
+        \u00b7 recorded ${esc(editing.date_display || editing.date_iso || '')}. The purchase number,
+        its date and any payments already received stay as they are.</div>` : ''}
       <div class="pl-sub">Tick what was bought, then enter <b>both</b> prices per unit, <b>excluding
         GST</b>. Cost is what the supplier charged us; selling price is prefilled from this
         quotation — change it if the final deal differed. Shubh Pulse reads these two figures to
@@ -859,8 +906,10 @@ function renderPurchase() {
       </table>
     </div>
     <div class="pl-extras">
-      <label class="pl-field">Shipping / freight<input type="number" min="0" step="0.01" id="plShipping" value="0"/></label>
-      <label class="pl-field">Fulfilment hub<input type="text" id="plHub" placeholder="e.g. Ahmedabad HQ"/></label>
+      <label class="pl-field">Shipping / freight<input type="number" min="0" step="0.01" id="plShipping"
+        value="${editing ? (Number(editing.shipping_cost) || 0) : 0}"/></label>
+      <label class="pl-field">Fulfilment hub<input type="text" id="plHub" placeholder="e.g. Ahmedabad HQ"
+        value="${editing ? esc(editing.fulfilment_hub || '') : ''}"/></label>
     </div>
     <div class="pl-total" id="plTotal"></div>`;
 
@@ -904,6 +953,9 @@ function updatePurchaseTotal() {
 async function savePurchaseFromModal() {
   const picks = collectPurchaseSelections();
   if (!picks.length) return alert('Tick at least one item first.');
+
+  if (State.editingPurchaseId) return savePurchaseEdit(picks);
+
   const res = await CDATA.recordPurchase(State.purchaseQuoteId, picks, {
     shipping: Number(($('plShipping') || {}).value) || 0,
     hub: (($('plHub') || {}).value || '').trim(),
@@ -945,6 +997,33 @@ function noteStockRestored(res) {
   const n = res && res.stockRestored;
   if (!n) return '';
   return `\n\n${n} unit${n > 1 ? 's' : ''} returned to stock.`;
+}
+
+/* Saving a correction. Same reporting as a new purchase, because the stock
+   moved either way and a silent change to a recorded sale is worse than none. */
+function savePurchaseEdit(picks) {
+  const res = CDATA.updatePurchase(State.editingPurchaseId, picks, {
+    shipping: Number(($('plShipping') || {}).value) || 0,
+    hub: (($('plHub') || {}).value || '').trim(),
+  });
+  if (!res.ok) return alert(res.error || 'Could not update that purchase.');
+
+  State.editingPurchaseId = null;
+  $('purchaseModal').classList.remove('open');
+  renderSaved();
+  renderCatalog();
+  if (State.view === 'payments') renderPayments();
+  if (State.view === 'inventory') { renderInvChips(); renderInventory($('invSearch').value); }
+  if (State.view === 'dashboard') renderDashboard();
+
+  const short = Object.keys(res.stockShort || {});
+  const note = short.length
+    ? `\n\nNot enough stock for ${short.length} item${short.length > 1 ? 's' : ''}:\n`
+      + short.map(k => `  \u2022 ${k} \u2014 ${res.stockShort[k]} short`).join('\n')
+    : '';
+  alert(`${res.purchaseNo} updated \u2014 ${res.lines} line${res.lines > 1 ? 's' : ''}, ${fmt(res.total)}.`
+    + `\n\nStock has been corrected to match. ${res.outstanding > 0
+        ? fmt(res.outstanding) + ' still outstanding.' : 'Nothing outstanding.'}` + note);
 }
 
 function deleteSavedQuote(id) {
@@ -1615,6 +1694,14 @@ function hideRowTip() { if (rowTipEl) rowTipEl.hidden = true; }
 function renderDashboard() {
   const box = $('dashboardBody');
   if (!box) return;
+  // Defaults live here, not only in openDashboard: any other caller of
+  // setView('dashboard') would otherwise land in calendarHTML with no month
+  // and throw, taking the whole view down.
+  State.dashRange = State.dashRange || '90';
+  if (!State.dashCal) {
+    const t = new Date();
+    State.dashCal = t.getFullYear() + '-' + String(t.getMonth() + 1).padStart(2, '0');
+  }
 
   const chips = $('dashRange');
   if (chips) chips.innerHTML = DASH_RANGES.map(r =>
@@ -2001,6 +2088,7 @@ function renderPayments() {
           <input type="text" placeholder="NEFT / cheque / cash" data-paymethod="${esc(p.id)}"/></label>
         <button class="qc-btn primary" data-paysave="${esc(p.id)}">Record payment</button>
         <button class="qc-btn" data-payremind="${esc(p.id)}" title="Add a reminder to your phone calendar">Remind me</button>
+        <button class="qc-btn" data-payedit="${esc(p.id)}" title="Correct what was bought, the cost or the selling price">Edit sale</button>
       </div>
     </div>`;
   }).join('');
@@ -2037,6 +2125,8 @@ function onPaymentsClick(e) {
   }
   const rem = e.target.closest('[data-payremind]');
   if (rem) { remindPayment(rem.dataset.payremind); return; }
+  const ed = e.target.closest('[data-payedit]');
+  if (ed) { openPurchaseEdit(ed.dataset.payedit); return; }
 }
 
 function onPaymentsChange(e) {

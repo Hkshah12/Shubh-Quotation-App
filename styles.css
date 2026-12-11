@@ -633,6 +633,9 @@ body.pay-mode #paymentsView { display: flex; grid-column: 1 / -1; }
   margin:0 auto; cursor:pointer; }
 .link-btn:hover { color:var(--primary); }
 
+.pl-editing { background:#fff3e0; border:1px solid #f0d9a8; color:#7a4e00; border-radius:8px;
+  padding:8px 12px; font-size:12px; line-height:1.5; margin-bottom:9px; }
+
 .pl-tablewrap { overflow-x:auto; border:1px solid var(--border); border-radius:var(--radius); }
 .pl-table { width:100%; border-collapse:collapse; font-size:13px; min-width:520px; }
 .pl-table th { text-align:left; font-size:10.5px; text-transform:uppercase; letter-spacing:.05em;

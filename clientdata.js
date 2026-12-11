@@ -262,8 +262,11 @@
     // with it and the shelf count stays wrong for good.
     const rec = readPurchases().find(p => p.id === id);
     const restored = rec ? revertStockForPurchase(rec) : 0;
+    const quoteId = rec && rec.quoteId;
     writePurchases(readPurchases().filter(p => p.id !== id));
     notify('purchases', 'del', id);
+    // Without this the quotation stays marked won after its only sale is gone.
+    if (quoteId) syncQuoteFromPurchases(quoteId);
     return { ok: true, stockRestored: restored };
   }
 
@@ -357,10 +360,13 @@
   }
 
   // How much of each quotation line has already been recorded as bought.
-  function purchasedQtyByLine(quoteId) {
+  function purchasedQtyByLine(quoteId, exceptId) {
     const tally = {};
     purchasesForQuote(quoteId).forEach(p => {
       if (p.status === 'cancelled') return;
+      // Re-editing a purchase must not count its own quantities as already
+      // taken, or a sale of 5 out of 5 leaves nothing to edit.
+      if (exceptId && p.id === exceptId) return;
       (p.items || []).forEach(l => { tally[l.line] = (tally[l.line] || 0) + (Number(l.qty) || 0); });
     });
     return tally;
@@ -467,6 +473,86 @@
     };
   }
 
+  /* A quotation's status follows how much of it was actually bought, so it is
+     recomputed whenever purchases change - a new one, an edit, or a deletion. */
+  function syncQuoteFromPurchases(quoteId) {
+    const tally = purchasedQtyByLine(quoteId);
+    const arr = readQuotes();
+    const quote = arr.find(x => x.id === quoteId);
+    if (!quote) return;
+    let anyOpen = false, anyBought = false;
+    (quote.items || []).forEach((it, i) => {
+      const bought = tally[i] || 0;
+      it.purchasedQty = bought;
+      if (bought > 0) anyBought = true;
+      if (bought < (Number(it.qty) || 0)) anyOpen = true;
+    });
+    quote.status = anyBought ? (anyOpen ? 'partial' : 'won') : quote.status;
+    writeQuotes(arr);
+    notify('quotes', 'put', quoteId, quote);
+  }
+
+  /* Re-record an existing purchase.
+
+     Three things move together or the books drift:
+       stock    - put back exactly what the old version took, then take the new
+                  amounts, so the shelf reflects a correction, not both runs;
+       receipts - payments already taken are kept, and the edit is refused if
+                  it would drop the total below what has been paid, because
+                  that is a refund, not a correction;
+       identity - the purchase number, its date and who recorded it do not
+                  change. This is the same sale, corrected. */
+  function updatePurchase(purchaseId, selections, extra) {
+    const all = readPurchases();
+    const rec = all.find(p => p.id === purchaseId);
+    if (!rec) return { ok: false, error: 'That purchase could not be found.' };
+    const q = getQuotation(rec.quoteId);
+    if (!q) return { ok: false, error: 'The quotation behind this purchase is gone, so it cannot be re-edited.' };
+    if (!(selections || []).some(s => (Number(s.qty) || 0) > 0)) {
+      return { ok: false, error: 'Keep at least one line, with a quantity above zero.' };
+    }
+
+    const built = buildPurchaseLines(q, selections, purchasedQtyByLine(rec.quoteId, rec.id));
+    const lines = built.lines, gstPct = built.gstPct;
+    if (!lines.length) return { ok: false, error: 'Nothing left to record on those lines.' };
+
+    const netTotal = lines.reduce((s, l) => s + l.unit_price_net * l.qty, 0);
+    const gstTotal = netTotal * (gstPct / 100);
+    const shipping = Number(extra && extra.shipping) || 0;
+    const newTotal = netTotal + gstTotal + shipping;
+
+    const paid = paidTotal(rec);
+    if (paid - newTotal > 0.005) {
+      return { ok: false, error: 'This sale already has ' + paid.toFixed(2)
+        + ' received against it, which is more than the new total of ' + newTotal.toFixed(2)
+        + '. Remove a receipt first if money is going back.' };
+    }
+
+    revertStockForPurchase(rec);
+    const moved = applyStockForPurchase(lines);
+
+    rec.items = lines;
+    rec.gst_percent = gstPct;
+    rec.shipping_cost = shipping;
+    rec.net_total = netTotal;
+    rec.gst_total = gstTotal;
+    rec.total_amount = newTotal;
+    if (extra && extra.hub !== undefined) rec.fulfilment_hub = extra.hub;
+    rec.stock_applied = moved.applied;
+    rec.stock_short = moved.short;
+    rec.amount_paid = paid;
+    rec.payment_status = paymentStatusOf(rec);
+    rec.editedAt = Date.now();
+
+    writePurchases(all);
+    notify('purchases', 'put', rec.id, rec);
+    syncQuoteFromPurchases(rec.quoteId);
+
+    return { ok: true, id: rec.id, purchaseNo: rec.purchaseNo, total: newTotal,
+             lines: lines.length, stockApplied: moved.applied, stockShort: moved.short,
+             outstanding: outstandingOf(rec) };
+  }
+
   async function recordPurchase(quoteId, selections, extra) {
     const q = getQuotation(quoteId);
     if (!q) return { ok: false, error: 'That quotation could not be found.' };
@@ -516,22 +602,7 @@
 
     savePurchase(rec);
 
-    // Mirror the result back onto the quotation so its status stays truthful.
-    const tally = purchasedQtyByLine(quoteId);
-    const arr = readQuotes();
-    const quote = arr.find(x => x.id === quoteId);
-    if (quote) {
-      let anyOpen = false, anyBought = false;
-      (quote.items || []).forEach((it, i) => {
-        const bought = tally[i] || 0;
-        it.purchasedQty = bought;
-        if (bought > 0) anyBought = true;
-        if (bought < (Number(it.qty) || 0)) anyOpen = true;
-      });
-      quote.status = anyBought ? (anyOpen ? 'partial' : 'won') : quote.status;
-      writeQuotes(arr);
-      notify('quotes', 'put', quoteId, quote);
-    }
+    syncQuoteFromPurchases(quoteId);
 
     return { ok: true, id: rec.id, purchaseNo, total: rec.total_amount, lines: lines.length,
              stockApplied: moved.applied, stockShort: moved.short };
@@ -744,7 +815,7 @@
     saveQuotation, listQuotations, getQuotation, updateQuotationMeta, deleteQuotation,
     recordPurchase, previewPurchase, listPurchases, getPurchase, savePurchase, deletePurchase,
     purchasesForQuote, purchasedQtyByLine, nextPurchaseNo, quotedNetUnits,
-    recordPayment, deletePayment, setPaymentDue, listReceivables,
+    recordPayment, deletePayment, setPaymentDue, listReceivables, updatePurchase,
     paidTotal, outstandingOf, paymentStatusOf, isPaymentOverdue, PAYMENT_TERMS_DAYS,
     listCustomers, getCustomer, saveCustomer, deleteCustomer,
     getStock, hasStock, setStock, adjustStock, untrackStock, listInventory, inventoryMap,
