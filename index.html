@@ -32,6 +32,7 @@
     <button id="btnInventory" title="Stock / inventory list">Inventory</button>
     <button id="btnPayments" title="Money owed on recorded sales">Payments</button>
     <button id="btnDashboard" title="Revenue, profit and what is owed">Dashboard</button>
+    <button id="btnHistory" title="Who recorded or changed what, and when">History</button>
     <button id="btnSettings" title="Company details, GST, terms">Settings</button>
     <button id="btnNew" class="primary" title="Start a fresh quotation">+ New Quote</button>
   </header>
@@ -113,6 +114,29 @@
         </div>
       </div>
     </section>
+    <!-- HISTORY (full view, toggled from the topbar) -->
+    <section class="inventory-view" id="historyView">
+      <div class="inv-head">
+        <div class="inv-head-top">
+          <h2>History</h2>
+          <div class="inv-head-actions">
+            <button id="btnHistExport" class="mini-btn" title="Printable history sheet">Export</button>
+            <button id="btnHistClose" class="mini-btn">Back to catalogue</button>
+          </div>
+        </div>
+        <div class="inv-stats" id="histStats"></div>
+        <div class="inv-tools">
+          <div class="search">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+            <input id="histSearch" type="search" autocomplete="off"
+                   placeholder="Search by person, purchase number, action or date…"/>
+          </div>
+          <div class="chips" id="histChips"></div>
+        </div>
+      </div>
+      <div class="hist-list" id="historyList"></div>
+    </section>
+
     <!-- DASHBOARD (full view, toggled from the topbar) -->
     <section class="inventory-view" id="dashboardView">
       <div class="inv-head">

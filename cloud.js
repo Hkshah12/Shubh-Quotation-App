@@ -14,7 +14,7 @@
 
   const CFG = window.FIREBASE_CONFIG;
   const SDK = 'https://www.gstatic.com/firebasejs/10.12.5';
-  const COLLECTIONS = ['customers', 'quotes', 'inventory', 'purchases'];
+  const COLLECTIONS = ['customers', 'quotes', 'inventory', 'purchases', 'audit_logs'];
 
   // Public surface — always exists so app.js can call it safely.
   const Cloud = {
@@ -94,8 +94,17 @@
     if (!db || !Cloud.user || COLLECTIONS.indexOf(collection) < 0 || !id) return;
     try {
       const ref = fb.doc(db, collection, safeKey(id));
-      if (op === 'del') fb.deleteDoc(ref).catch(() => {});
-      else fb.setDoc(ref, Object.assign({}, data, { id })).catch(() => {});
+      if (op === 'del') {
+        // History is append-only by rule; a delete would be rejected anyway.
+        if (collection === 'audit_logs') return;
+        fb.deleteDoc(ref).catch(() => {});
+      } else {
+        const payload = Object.assign({}, data, { id });
+        // The audit rule checks actor_uid against the signed-in user, so stamp
+        // it at push time: the entry may have been written while signed out.
+        if (collection === 'audit_logs') payload.actor_uid = Cloud.user.uid;
+        fb.setDoc(ref, payload).catch(() => {});
+      }
     } catch (e) {}
   }
 
@@ -134,6 +143,7 @@
       else if (collection === 'quotes') list = CDATA.listQuotations().map(i => CDATA.getQuotation(i.id));
       else if (collection === 'inventory') list = CDATA.listInventory();
       else if (collection === 'purchases') list = CDATA.listPurchases();
+      else if (collection === 'audit_logs') list = CDATA.readAudit();
       else list = [];
       (list || []).forEach(rec => {
         if (!rec || !rec.id || remoteIds[collection].has(rec.id)) return;

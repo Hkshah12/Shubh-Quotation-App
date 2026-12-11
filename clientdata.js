@@ -11,6 +11,7 @@
     inventory: 'shubh_inventory',
     purchases: 'shubh_purchases',
     purchaseCounter: 'shubh_purchase_counter',
+    audit: 'shubh_audit',
   };
 
   // ---------- cloud-sync bridge ----------
@@ -265,6 +266,15 @@
     const quoteId = rec && rec.quoteId;
     writePurchases(readPurchases().filter(p => p.id !== id));
     notify('purchases', 'del', id);
+    if (rec) {
+      logAudit('purchase.deleted', {
+        entity: 'purchase', entityId: id, ref: rec.purchaseNo,
+        summary: 'Deleted a sale of ' + (Number(rec.total_amount) || 0).toFixed(2)
+               + ' dated ' + (rec.date_display || rec.date_iso || '')
+               + (restored ? '; ' + restored + ' unit(s) returned to stock' : ''),
+        total: rec.total_amount,
+      });
+    }
     // Without this the quotation stays marked won after its only sale is gone.
     if (quoteId) syncQuoteFromPurchases(quoteId);
     return { ok: true, stockRestored: restored };
@@ -326,6 +336,13 @@
     rec.payment_status = paymentStatusOf(rec);
     writePurchases(all);
     notify('purchases', 'put', rec.id, rec);
+    logAudit('payment.received', {
+      entity: 'purchase', entityId: rec.id, ref: rec.purchaseNo,
+      summary: 'Payment of ' + amount.toFixed(2)
+             + (payment && payment.method ? ' by ' + payment.method : '')
+             + '; ' + outstandingOf(rec).toFixed(2) + ' still outstanding',
+      total: amount,
+    });
     return { ok: true, outstanding: outstandingOf(rec), status: rec.payment_status };
   }
 
@@ -333,11 +350,18 @@
     const all = readPurchases();
     const rec = all.find(p => p.id === purchaseId);
     if (!rec) return { ok: false, error: 'That sale could not be found.' };
+    const gone = (rec.payments || []).find(p => p.id === paymentId);
     rec.payments = (rec.payments || []).filter(p => p.id !== paymentId);
     rec.amount_paid = paidTotal(rec);
     rec.payment_status = paymentStatusOf(rec);
     writePurchases(all);
     notify('purchases', 'put', rec.id, rec);
+    logAudit('payment.removed', {
+      entity: 'purchase', entityId: rec.id, ref: rec.purchaseNo,
+      summary: 'Removed a receipt of ' + ((gone && Number(gone.amount)) || 0).toFixed(2)
+             + '; ' + outstandingOf(rec).toFixed(2) + ' now outstanding',
+      total: (gone && gone.amount) || 0,
+    });
     return { ok: true, outstanding: outstandingOf(rec) };
   }
 
@@ -357,6 +381,68 @@
     return readPurchases()
       .filter(p => p.status !== 'cancelled' && outstandingOf(p) > 0)
       .sort((a, b) => (a.due_date || '9999-12-31').localeCompare(b.due_date || '9999-12-31'));
+  }
+
+  /* ---------- history ----------
+     An append-only record of who changed what, and when. Entries are never
+     edited or deleted by the app: a history that can be quietly rewritten is
+     not a history. Trimming only ever drops the OLDEST entries, and only to
+     stop one device's storage filling up.
+
+     actor_uid is left blank on a device that is signed out; cloud.js stamps
+     the real uid as it pushes, which is what the Firestore rule checks. */
+  const AUDIT_CAP = 2000;
+
+  function readAudit() {
+    try { return JSON.parse(localStorage.getItem(LS.audit) || '[]'); } catch (e) { return []; }
+  }
+  function writeAudit(a) { localStorage.setItem(LS.audit, JSON.stringify(a)); }
+
+  function currentActor() {
+    try {
+      const u = window.Cloud && Cloud.user;
+      if (u && u.email) return { name: u.email, uid: u.uid || '' };
+    } catch (e) {}
+    return { name: 'this device (not signed in)', uid: '' };
+  }
+
+  function logAudit(action, entry) {
+    const who = currentActor();
+    const now = Date.now();
+    const rec = Object.assign({
+      id: 'AUD-' + now.toString(36).toUpperCase() + '-' + Math.random().toString(36).slice(2, 7),
+      ts: now,
+      at_iso: isoToday(),
+      at_display: new Date(now).toLocaleString('en-IN',
+        { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }),
+      actor: who.name,
+      actor_uid: who.uid,
+      action,
+    }, entry || {});
+
+    const all = readAudit();
+    all.push(rec);
+    // Oldest first out, so the newest history is the part that always survives.
+    while (all.length > AUDIT_CAP) all.shift();
+    writeAudit(all);
+    notify('audit_logs', 'put', rec.id, rec);
+    return rec;
+  }
+
+  function listAudit(filter) {
+    const f = (filter || '').toLowerCase().trim();
+    const all = readAudit().slice().sort((a, b) => (b.ts || 0) - (a.ts || 0));
+    if (!f) return all;
+    const terms = f.split(/\s+/).filter(Boolean);
+    return all.filter(r => {
+      const hay = [r.actor, r.action, r.ref, r.summary, r.at_display, r.at_iso]
+        .filter(Boolean).join(' ').toLowerCase();
+      return terms.every(t => hay.includes(t));
+    });
+  }
+
+  function auditForEntity(entityId) {
+    return readAudit().filter(r => r.entityId === entityId).sort((a, b) => (b.ts || 0) - (a.ts || 0));
   }
 
   // How much of each quotation line has already been recorded as bought.
@@ -528,9 +614,17 @@
         + '. Remove a receipt first if money is going back.' };
     }
 
+    const beforeTotal = Number(rec.total_amount) || 0;
+    const beforeLines = (rec.items || []).length;
+    const beforeDate = rec.date_iso || '';
+
     revertStockForPurchase(rec);
     const moved = applyStockForPurchase(lines);
 
+    if (extra && extra.date) {
+      rec.date_iso = extra.date;
+      rec.date_display = displayDate(extra.date) || extra.date;
+    }
     rec.items = lines;
     rec.gst_percent = gstPct;
     rec.shipping_cost = shipping;
@@ -546,6 +640,22 @@
 
     writePurchases(all);
     notify('purchases', 'put', rec.id, rec);
+
+    const changes = [];
+    if (beforeLines !== lines.length) changes.push(beforeLines + ' \u2192 ' + lines.length + ' lines');
+    if (Math.abs(beforeTotal - newTotal) > 0.005) {
+      changes.push('total ' + beforeTotal.toFixed(2) + ' \u2192 ' + newTotal.toFixed(2));
+    }
+    if (beforeDate !== rec.date_iso) {
+      changes.push('dated ' + (displayDate(beforeDate) || beforeDate || 'unset')
+                 + ' \u2192 ' + (displayDate(rec.date_iso) || rec.date_iso));
+    }
+    logAudit('purchase.edited', {
+      entity: 'purchase', entityId: rec.id, ref: rec.purchaseNo,
+      summary: changes.length ? ('Re-recorded: ' + changes.join(', ')) : 'Re-recorded, figures unchanged',
+      total: newTotal, date_iso: rec.date_iso,
+    });
+
     syncQuoteFromPurchases(rec.quoteId);
 
     return { ok: true, id: rec.id, purchaseNo: rec.purchaseNo, total: newTotal,
@@ -567,13 +677,17 @@
     const gstTotal = netTotal * (gstPct / 100);
     const shipping = Number(extra && extra.shipping) || 0;
     const { purchaseNo } = await nextPurchaseNo();
-    const today = new Date();
+    // A sale can be entered long after it happened, so the date is the
+    // operator's to set. Without this every back-entered sale lands in the
+    // current month and the dashboard's trend is wrong.
+    const dateISO = (extra && extra.date) || isoToday();
+    const today = new Date(dateISO + 'T00:00:00');
 
     const rec = {
       purchaseNo,
       quoteId, quoteNo: q.quoteNo || '',
-      date_iso: `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`,
-      date_display: today.toLocaleDateString('en-IN', { year: 'numeric', month: 'short', day: 'numeric' }),
+      date_iso: dateISO,
+      date_display: displayDate(dateISO) || dateISO,
       customer: Object.assign({}, q.client || {}),
       customerId: ((q.client && q.client.name) || '').trim().toLowerCase().replace(/\s+/g, ' '),
       items: lines,
@@ -601,6 +715,15 @@
     rec.stock_short = moved.short;
 
     savePurchase(rec);
+
+    logAudit('purchase.recorded', {
+      entity: 'purchase', entityId: rec.id, ref: purchaseNo,
+      summary: 'Recorded ' + lines.length + ' line' + (lines.length > 1 ? 's' : '')
+             + ' for ' + ((q.client && q.client.name) || 'a customer')
+             + ', dated ' + (displayDate(dateISO) || dateISO)
+             + ', total ' + rec.total_amount.toFixed(2),
+      total: rec.total_amount, date_iso: dateISO,
+    });
 
     syncQuoteFromPurchases(quoteId);
 
@@ -722,6 +845,16 @@
       const arr = readInventory().filter(x => x.id !== id);
       arr.push(Object.assign({}, data, { id }));
       writeInventory(arr);
+    } else if (collection === 'audit_logs') {
+      // History arrives from other devices. Never replace an entry that is
+      // already here - the ledger only ever grows.
+      const arr = readAudit();
+      if (!arr.some(r => r.id === id)) {
+        arr.push(Object.assign({}, data, { id }));
+        arr.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+        while (arr.length > AUDIT_CAP) arr.shift();
+        writeAudit(arr);
+      }
     } else if (collection === 'purchases') {
       const arr = readPurchases().filter(p => p.id !== id);
       arr.push(Object.assign({}, data, { id }));
@@ -816,6 +949,7 @@
     recordPurchase, previewPurchase, listPurchases, getPurchase, savePurchase, deletePurchase,
     purchasesForQuote, purchasedQtyByLine, nextPurchaseNo, quotedNetUnits,
     recordPayment, deletePayment, setPaymentDue, listReceivables, updatePurchase,
+    logAudit, listAudit, auditForEntity, readAudit,
     paidTotal, outstandingOf, paymentStatusOf, isPaymentOverdue, PAYMENT_TERMS_DAYS,
     listCustomers, getCustomer, saveCustomer, deleteCustomer,
     getStock, hasStock, setStock, adjustStock, untrackStock, listInventory, inventoryMap,

@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v41'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v42'; // bump on every deploy so you can confirm you're on the latest
 
 const State = {
   catalog: [],
@@ -43,6 +43,7 @@ async function init() {
       if (State.view === 'inventory') { renderInvChips(); renderInventory($('invSearch').value); }
       else if (State.view === 'payments') renderPayments();
       else if (State.view === 'dashboard') renderDashboard();
+      else if (State.view === 'history') renderHistory();
       renderCatalog(); // reflect synced stock levels on the catalog badges
     });
   }
@@ -349,6 +350,12 @@ function bindUI() {
   $('dashboardBody').addEventListener('pointerleave', onDashLeave, true);
   $('dashboardBody').addEventListener('click', onDashBodyClick);
   $('dashboardBody').addEventListener('input', onDashInput);
+  // History
+  $('btnHistory').addEventListener('click', openHistory);
+  $('btnHistClose').addEventListener('click', closeHistory);
+  $('btnHistExport').addEventListener('click', exportHistory);
+  $('histChips').addEventListener('click', onHistClick);
+  $('histSearch').addEventListener('input', renderHistory);
   // Payments
   $('btnPayments').addEventListener('click', openPayments);
   $('btnPayClose').addEventListener('click', closePayments);
@@ -906,6 +913,9 @@ function renderPurchase() {
       </table>
     </div>
     <div class="pl-extras">
+      <label class="pl-field">Date of sale<input type="date" id="plDate"
+        value="${editing ? esc(editing.date_iso || CDATA.isoToday()) : CDATA.isoToday()}"
+        title="When the sale actually happened. Back-date it and the dashboard counts it in that month."/></label>
       <label class="pl-field">Shipping / freight<input type="number" min="0" step="0.01" id="plShipping"
         value="${editing ? (Number(editing.shipping_cost) || 0) : 0}"/></label>
       <label class="pl-field">Fulfilment hub<input type="text" id="plHub" placeholder="e.g. Ahmedabad HQ"
@@ -957,6 +967,7 @@ async function savePurchaseFromModal() {
   if (State.editingPurchaseId) return savePurchaseEdit(picks);
 
   const res = await CDATA.recordPurchase(State.purchaseQuoteId, picks, {
+    date: ($('plDate') || {}).value || CDATA.isoToday(),
     shipping: Number(($('plShipping') || {}).value) || 0,
     hub: (($('plHub') || {}).value || '').trim(),
     by: (window.Cloud && Cloud.user && Cloud.user.email) || '',
@@ -1003,6 +1014,7 @@ function noteStockRestored(res) {
    moved either way and a silent change to a recorded sale is worse than none. */
 function savePurchaseEdit(picks) {
   const res = CDATA.updatePurchase(State.editingPurchaseId, picks, {
+    date: ($('plDate') || {}).value || undefined,
     shipping: Number(($('plShipping') || {}).value) || 0,
     hub: (($('plHub') || {}).value || '').trim(),
   });
@@ -1243,6 +1255,156 @@ function onInventoryChange(e) {
   if (qt) { CDATA.setStock(qt.dataset.qty, qt.value); afterInventoryChange(); }
 }
 
+/* ---------------- History ----------------
+   Who recorded or changed what, and when. Append-only: the app writes entries
+   and never edits or deletes them, because a history that can be quietly
+   rewritten is not a history. It syncs like everything else, so the record is
+   the same on every device rather than per-laptop. */
+
+const HIST_FILTERS = [
+  { key: 'all',       label: 'Everything' },
+  { key: 'purchase',  label: 'Sales' },
+  { key: 'payment',   label: 'Payments' },
+  { key: 'deleted',   label: 'Deletions' },
+];
+
+const ACTION_LABEL = {
+  'purchase.recorded': 'Sale recorded',
+  'purchase.edited':   'Sale re-recorded',
+  'purchase.deleted':  'Sale deleted',
+  'payment.received':  'Payment received',
+  'payment.removed':   'Receipt removed',
+};
+
+function openHistory() { setView('history'); }
+function closeHistory() { setView('catalog'); }
+
+function histMatchesFilter(r, key) {
+  if (key === 'all') return true;
+  if (key === 'deleted') return /deleted|removed/.test(r.action || '');
+  return String(r.action || '').startsWith(key);
+}
+
+function renderHistory() {
+  const box = $('historyList');
+  if (!box) return;
+  State.histFilter = State.histFilter || 'all';
+  const q = ($('histSearch') && $('histSearch').value) || '';
+
+  const chips = $('histChips');
+  if (chips) chips.innerHTML = HIST_FILTERS.map(f =>
+    `<button class="chip ${State.histFilter === f.key ? 'active' : ''}" data-histf="${f.key}">${f.label}</button>`).join('');
+
+  const all = CDATA.listAudit('');
+  const rows = CDATA.listAudit(q).filter(r => histMatchesFilter(r, State.histFilter));
+
+  const stats = $('histStats');
+  if (stats) {
+    const people = new Set(all.map(r => r.actor).filter(Boolean));
+    const last = all[0];
+    const stat = (l, v, cls) =>
+      `<div class="inv-stat ${cls || ''}"><span class="isv">${v}</span><span class="isl">${l}</span></div>`;
+    stats.innerHTML = stat('entries', all.length)
+      + stat(people.size === 1 ? 'person' : 'people', people.size)
+      + stat('showing', rows.length)
+      + stat('last change', last ? esc(String(last.at_display || '').split(',')[0]) : '\u2014');
+  }
+
+  if (!all.length) {
+    box.innerHTML = `<div class="empty"><div>Nothing recorded yet. Recording a sale, correcting one
+      or taking a payment will appear here, with who did it and when.</div></div>`;
+    return;
+  }
+  if (!rows.length) {
+    box.innerHTML = `<div class="empty"><div>No entries match that.</div></div>`;
+    return;
+  }
+
+  // Grouped by day, so the ledger reads as a diary rather than a flat list.
+  const byDay = {};
+  rows.forEach(r => { (byDay[r.at_iso] = byDay[r.at_iso] || []).push(r); });
+
+  box.innerHTML = Object.keys(byDay).sort().reverse().map(day => `
+    <div class="hist-day">
+      <div class="hist-date">${esc(CDATA.displayDate(day, 'long') || day)}
+        <span>${byDay[day].length} change${byDay[day].length === 1 ? '' : 's'}</span></div>
+      ${byDay[day].map(r => {
+        const kind = /deleted|removed/.test(r.action) ? 'del'
+                   : /edited/.test(r.action) ? 'edit'
+                   : /payment/.test(r.action) ? 'pay' : 'new';
+        const time = String(r.at_display || '').split(', ').slice(1).join(', ') || '';
+        return `<div class="hist-row ${kind}">
+          <div class="hr-when">${esc(time)}</div>
+          <div class="hr-main">
+            <div class="hr-top"><span class="hr-act">${esc(ACTION_LABEL[r.action] || r.action)}</span>
+              ${r.ref ? `<b>${esc(r.ref)}</b>` : ''}</div>
+            <div class="hr-sum">${esc(r.summary || '')}</div>
+          </div>
+          <div class="hr-who" title="${esc(r.actor || '')}">${esc(r.actor || 'unknown')}</div>
+        </div>`;
+      }).join('')}
+    </div>`).join('');
+}
+
+function onHistClick(e) {
+  const f = e.target.closest('[data-histf]');
+  if (!f) return;
+  State.histFilter = f.dataset.histf;
+  renderHistory();
+}
+
+/* A printable history sheet, same pattern as the stock sheet. */
+function exportHistory() {
+  const rows = CDATA.listAudit(($('histSearch') && $('histSearch').value) || '')
+    .filter(r => histMatchesFilter(r, State.histFilter));
+  if (!rows.length) return alert('Nothing in the history to export yet.');
+  const s = State.settings;
+  const today = CDATA.displayDate(CDATA.isoToday(), 'long');
+  const body = rows.map(r => `<tr>
+      <td class="mono">${esc(r.at_display || '')}</td>
+      <td>${esc(ACTION_LABEL[r.action] || r.action)}</td>
+      <td class="mono">${esc(r.ref || '')}</td>
+      <td>${esc(r.summary || '')}</td>
+      <td>${esc(r.actor || '')}</td>
+    </tr>`).join('');
+
+  const html = `<!doctype html><html><head><meta charset="utf-8"/>
+<title>History \u2014 ${esc(s.company || 'Shubh Enterprise')} \u2014 ${esc(today)}</title>
+<style>
+  @page { size: A4 landscape; margin: 13mm; }
+  *{box-sizing:border-box}
+  body{font-family:'Figtree',Arial,sans-serif;color:#1A1410;margin:0;font-size:10.5px;}
+  h1{font-family:'EB Garamond',Georgia,serif;color:#C00000;margin:0 0 2px;font-size:21px;}
+  .sub1{color:#6b6253;font-size:11px;margin-bottom:10px;}
+  .head{border-bottom:2px solid #C00000;padding-bottom:8px;margin-bottom:11px;}
+  table{width:100%;border-collapse:collapse;}
+  th{background:#C00000;color:#fff;text-align:left;padding:5px 7px;font-size:9px;
+     text-transform:uppercase;letter-spacing:.04em;}
+  td{padding:4px 7px;border-bottom:1px solid #EFE8D8;vertical-align:top;}
+  tr:nth-child(even) td{background:#FFFCF0;}
+  .mono{font-family:ui-monospace,Consolas,monospace;font-size:9.5px;white-space:nowrap;}
+  .foot{margin-top:10px;color:#6b6253;font-size:9px;}
+  @media print{.noprint{display:none}tr{page-break-inside:avoid}}
+</style></head><body>
+  <div class="head"><h1>${esc(s.company || 'Shubh Enterprise')}</h1>
+    <div class="sub1">History \u00b7 ${rows.length} entries \u00b7 ${esc(today)}</div></div>
+  <table><thead><tr><th style="width:130px">When</th><th style="width:118px">Action</th>
+    <th style="width:96px">Reference</th><th>What changed</th><th style="width:170px">By</th>
+  </tr></thead><tbody>${body}</tbody></table>
+  <p class="foot">Entries are written when a sale is recorded, re-recorded or deleted, and when a
+    payment is received or removed. The app never edits or deletes an entry.</p>
+  <p class="noprint" style="margin-top:12px;color:#6b6253;font-size:11px;">
+    Press Ctrl&nbsp;+&nbsp;P (or Cmd&nbsp;+&nbsp;P) to print, or save as PDF.</p>
+</body></html>`;
+
+  const blob = new Blob([html], { type: 'text/html' });
+  const url = URL.createObjectURL(blob);
+  if (!window.open(url, '_blank')) {
+    CDATA.downloadBlob(html, 'History - ' + CDATA.isoToday() + '.html', 'text/html');
+  }
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
 /* ---------------- Views ----------------
    Catalogue, Inventory, Payments and Dashboard are one exclusive choice, so
    they are set through one function rather than each toggling its own class.
@@ -1251,7 +1413,8 @@ function onInventoryChange(e) {
    the other with !important, and the result was a blank page that the next
    click could only make worse. A single writer makes that state unreachable. */
 
-const VIEW_CLASS = { catalog: '', inventory: 'inv-mode', payments: 'pay-mode', dashboard: 'dash-mode' };
+const VIEW_CLASS = { catalog: '', inventory: 'inv-mode', payments: 'pay-mode',
+                     dashboard: 'dash-mode', history: 'hist-mode' };
 
 function setView(name) {
   if (!(name in VIEW_CLASS)) name = 'catalog';
@@ -1262,14 +1425,15 @@ function setView(name) {
 
   // Mark where we are, so the topbar answers "which page am I on?"
   [['catalog', null], ['inventory', 'btnInventory'], ['payments', 'btnPayments'],
-   ['dashboard', 'btnDashboard']].forEach(([v, id]) => {
+   ['dashboard', 'btnDashboard'], ['history', 'btnHistory']].forEach(([v, id]) => {
     if (!id) return;
     const el = $(id);
     if (el) el.classList.toggle('view-active', State.view === v);
   });
 
   // Re-run the entry animation even when re-entering the same view.
-  const host = { inventory: 'inventoryView', payments: 'paymentsView', dashboard: 'dashboardView' }[name];
+  const host = { inventory: 'inventoryView', payments: 'paymentsView',
+                 dashboard: 'dashboardView', history: 'historyView' }[name];
   if (host) {
     const el = $(host);
     if (el) { el.classList.remove('view-enter'); void el.offsetWidth; el.classList.add('view-enter'); }
@@ -1278,6 +1442,7 @@ function setView(name) {
   if (name === 'inventory') { renderInvChips(); renderInventory($('invSearch').value); }
   else if (name === 'payments') renderPayments();
   else if (name === 'dashboard') renderDashboard();
+  else if (name === 'history') renderHistory();
   else renderCatalog();
 
   // A view switch is a new page as far as reading position goes.
