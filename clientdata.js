@@ -537,10 +537,16 @@
   }
 
   // Totals for a selection without saving anything — what the modal displays.
+  // extra.exceptId is the purchase being corrected: without it its own
+  // quantities count as already taken, every line comes back with nothing
+  // left to record, and the modal reads "Nothing selected yet" while the save
+  // underneath works fine. The preview has to exclude exactly what
+  // updatePurchase excludes or the two disagree.
   function previewPurchase(quoteId, selections, extra) {
     const q = getQuotation(quoteId);
     if (!q) return null;
-    const { lines, gstPct } = buildPurchaseLines(q, selections, purchasedQtyByLine(quoteId));
+    const { lines, gstPct } = buildPurchaseLines(q, selections,
+      purchasedQtyByLine(quoteId, (extra && extra.exceptId) || null));
     const net = lines.reduce((s, l) => s + l.unit_price_net * l.qty, 0);
     const gst = net * (gstPct / 100);
     const shipping = Number(extra && extra.shipping) || 0;

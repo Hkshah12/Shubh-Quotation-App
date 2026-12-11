@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v43'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v44'; // bump on every deploy so you can confirm you're on the latest
 
 const State = {
   catalog: [],
@@ -384,6 +384,10 @@ function bindUI() {
   });
   // Record purchase (delegated: the body is re-rendered each time it opens)
   $('btnSavePurchase').addEventListener('click', savePurchaseFromModal);
+  $('purchaseBody').addEventListener('click', e => {
+    const go = e.target.closest('[data-gopurchase]');
+    if (go) openPurchaseEdit(go.dataset.gopurchase);
+  });
   $('purchaseBody').addEventListener('input', updatePurchaseTotal);
   $('purchaseBody').addEventListener('change', updatePurchaseTotal);
   // Cloud sync
@@ -858,6 +862,15 @@ function renderPurchase() {
     ? CDATA.listPurchases().find(x => x.id === State.editingPurchaseId) : null;
   // When correcting a purchase, its own quantities are not "already taken".
   const already = CDATA.purchasedQtyByLine(q.id, editing ? editing.id : null);
+  // A line can be fully taken by a *different* sale against the same quote.
+  // Saying only "All recorded" leaves no way to find where it went, so keep
+  // the sale that holds it, and what it recorded, to show on the row.
+  const holder = {};
+  CDATA.purchasesForQuote(q.id).forEach(p => {
+    if (p.status === 'cancelled') return;
+    if (editing && p.id === editing.id) return;
+    (p.items || []).forEach(l => { if (!holder[l.line]) holder[l.line] = { p, l }; });
+  });
   // What this purchase currently records, keyed by quotation line.
   const prev = {};
   if (editing) (editing.items || []).forEach(l => { prev[l.line] = l; });
@@ -875,6 +888,13 @@ function renderPurchase() {
     const was = prev[i];
     const done = remaining <= 0 && !was;
     const quotedNet = netUnits[i] || 0;
+    const held = done ? holder[i] : null;
+    // On a locked line show what the other sale actually recorded, not the
+    // quoted price - the two are often different, and showing the quote here
+    // reads as "this is what we charged", which may simply be untrue.
+    const shownCost = was ? was.unit_cost : (held ? held.l.unit_cost : null);
+    const shownSell = was ? Number(was.unit_price_net)
+      : (held ? Number(held.l.unit_price_net) : (quotedNet || null));
     return `<tr class="${done ? 'pl-done' : ''}">
       <td><input type="checkbox" data-pick="${i}" ${done ? 'disabled' : ''} ${was ? 'checked' : ''}/></td>
       <td>
@@ -883,14 +903,18 @@ function renderPurchase() {
       </td>
       <td class="pl-qty">
         ${done
-          ? '<span class="pl-tag">All recorded</span>'
+          ? `<span class="pl-tag">All recorded</span>${held
+              ? `<div class="pl-elsewhere">on <b>${esc(held.p.purchaseNo || '')}</b>
+                   <button type="button" class="pl-jump" data-gopurchase="${esc(held.p.id)}"
+                     title="Correct this item on the sale that recorded it">Edit there</button></div>`
+              : ''}`
           : `<input type="number" min="1" max="${remaining}" value="${was ? was.qty : remaining}" data-qty="${i}"/>
              <span class="pl-of">of ${quoted}${bought ? ` (${bought} done)` : ''}</span>`}
       </td>
       <td><input type="number" min="0" step="0.01" placeholder="what we paid" data-cost="${i}"
-            value="${was && was.unit_cost !== null && was.unit_cost !== undefined ? was.unit_cost : ''}" ${done ? 'disabled' : ''}/></td>
+            value="${shownCost !== null && shownCost !== undefined ? shownCost : ''}" ${done ? 'disabled' : ''}/></td>
       <td><input type="number" min="0" step="0.01" data-sell="${i}" ${done ? 'disabled' : ''}
-            value="${was ? Number(was.unit_price_net).toFixed(2) : (quotedNet ? quotedNet.toFixed(2) : '')}"/></td>
+            value="${shownSell !== null && shownSell !== undefined ? Number(shownSell).toFixed(2) : ''}"/></td>
     </tr>`;
   }).join('');
 
@@ -953,6 +977,7 @@ function updatePurchaseTotal() {
   // Ask the data layer, so the preview can never disagree with what gets saved.
   const p = CDATA.previewPurchase(State.purchaseQuoteId, collectPurchaseSelections(), {
     shipping: Number(($('plShipping') || {}).value) || 0,
+    exceptId: State.editingPurchaseId || null,
   });
   if (!p) return;
   if (!p.count) {
@@ -1051,6 +1076,20 @@ function savePurchaseEdit(picks) {
 function deleteSavedQuote(id) {
   const q = CDATA.getQuotation(id);
   if (!q) return;
+  // A recorded sale is rebuilt from its quotation whenever it is corrected, so
+  // deleting the quotation locks those sales for good while their revenue
+  // still counts on the dashboard. Say so before it happens rather than
+  // letting the operator find out weeks later.
+  const sales = CDATA.purchasesForQuote(id).filter(p => p.status !== 'cancelled');
+  if (sales.length) {
+    const list = sales.map(p => p.purchaseNo || p.id).join(', ');
+    if (!confirm(`${sales.length} recorded sale${sales.length === 1 ? '' : 's'} (${list}) `
+      + `came off quotation ${q.quoteNo || id}.\n\n`
+      + `Deleting it does NOT delete ${sales.length === 1 ? 'that sale' : 'those sales'} — `
+      + `${sales.length === 1 ? 'it' : 'they'} will keep counting on the dashboard, but `
+      + `${sales.length === 1 ? 'it' : 'they'} can never be edited again, because a correction `
+      + `is rebuilt from the quotation.\n\nDelete the quotation anyway?`)) return;
+  }
   if (!confirm(`Delete quotation ${q.quoteNo || id} for ${(q.client && q.client.name) || '—'}? This cannot be undone.`)) return;
   CDATA.deleteQuotation(id);
   renderSaved();
