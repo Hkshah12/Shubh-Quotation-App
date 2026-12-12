@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v44'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v45'; // bump on every deploy so you can confirm you're on the latest
 
 const State = {
   catalog: [],

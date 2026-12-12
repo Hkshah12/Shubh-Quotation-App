@@ -123,10 +123,32 @@
   }
 
   // ---------- quote number ----------
+  // The highest number already spoken for this year, counting both saved
+  // quotations and the quote ids on the sales ledger. A deleted quotation
+  // leaves its sales behind, so its number must stay retired: handing it out
+  // again would make a brand-new quote inherit that sale.
+  function highestQuoteNo(year) {
+    const re = new RegExp('^SE[\\/_]' + year + '[\\/_](\\d+)');
+    let max = 0;
+    const look = (v) => {
+      const m = re.exec(String(v || ''));
+      if (m) max = Math.max(max, parseInt(m[1], 10) || 0);
+    };
+    readQuotes().forEach(q => { look(q.quoteNo); look(q.id); });
+    readPurchases().forEach(p => look(p.quoteId));
+    return max;
+  }
+
   async function nextQuoteNo() {
     let n = parseInt(localStorage.getItem(LS.counter) || '', 10);
     if (!n || isNaN(n)) { const s = await fileDefaults(); n = s.quoteCounter || 1; }
     const year = new Date().getFullYear();
+    // The counter lives in this browser only - it is never synced. Quotations
+    // and sales are. So a number this device has not issued can already be in
+    // use: raised on the phone, or on a quote deleted here whose sale is still
+    // on the ledger. A quotation's id is its number, so reissuing one would
+    // overwrite that quotation and adopt its recorded sales. Never go back.
+    n = Math.max(n, highestQuoteNo(year) + 1);
     const num = `SE/${year}/${String(n).padStart(4, '0')}`;
     localStorage.setItem(LS.counter, String(n + 1));
     return { quoteNo: num };
