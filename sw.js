@@ -1,6 +1,6 @@
 /* Service worker: network-first so updates reach users immediately; cache is only a
    fallback for offline. Bump CACHE on any change to force old caches to clear. */
-const CACHE = 'shubh-quote-v45';
+const CACHE = 'shubh-quote-v46';
 const SHELL = ['./', 'index.html', 'styles.css', 'firebase-config.js', 'clientdata.js',
   'quotedoc.js', 'cloud.js', 'app.js',
   'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
@@ -31,6 +31,17 @@ function cacheable(resp) {
   return !/no-store/i.test(resp.headers.get('Cache-Control') || '');
 }
 
+/* Network-first still goes through the browser's own HTTP cache, which on
+   GitHub Pages holds app.js for ten minutes. That is how a laptop kept running
+   last week's code after a fix had shipped - and a stale clientdata.js reissued
+   quotation numbers that were already taken. The page and the code behind it
+   must always come from the server, so ask for those with no-store. Pictures
+   and the catalogue stay on the normal path; they are big and rarely change. */
+function mustBeFresh(req) {
+  if (req.mode === 'navigate') return true;
+  return /\.(?:html|js|css|webmanifest)$/i.test(new URL(req.url).pathname);
+}
+
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET') return;
   // Only handle our own origin. Cross-origin requests (Firebase SDK, Firestore, fonts) go
@@ -38,7 +49,7 @@ self.addEventListener('fetch', (e) => {
   if (new URL(e.request.url).origin !== self.location.origin) return;
   // Network-first: always try the network (so the latest code/data is served), then cache.
   e.respondWith(
-    fetch(e.request).then(resp => {
+    fetch(e.request, mustBeFresh(e.request) ? { cache: 'no-store' } : undefined).then(resp => {
       if (cacheable(resp)) {
         const copy = resp.clone();
         caches.open(CACHE).then(c => c.put(e.request, copy)).catch(() => {});
