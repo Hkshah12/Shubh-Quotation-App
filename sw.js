@@ -1,6 +1,6 @@
 /* Service worker: network-first so updates reach users immediately; cache is only a
    fallback for offline. Bump CACHE on any change to force old caches to clear. */
-const CACHE = 'shubh-quote-v48';
+const CACHE = 'shubh-quote-v49';
 const SHELL = ['./', 'index.html', 'styles.css', 'firebase-config.js', 'clientdata.js',
   'quotedoc.js', 'cloud.js', 'app.js',
   'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
@@ -55,6 +55,11 @@ self.addEventListener('fetch', (e) => {
         caches.open(CACHE).then(c => c.put(e.request, copy)).catch(() => {});
       }
       return resp;
-    }).catch(() => caches.match(e.request).then(r => r || caches.match('index.html')))
+    }).catch(() =>
+      // The shell is precached under its bare name while the page asks for
+      // app.js?v=v49, so the version stamp must not count when falling back
+      // offline - otherwise every asset misses and the app looks broken.
+      caches.match(e.request, { ignoreSearch: true })
+        .then(r => r || caches.match('index.html')))
   );
 });

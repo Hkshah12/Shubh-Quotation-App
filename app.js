@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v48'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v49'; // bump on every deploy so you can confirm you're on the latest
 
 const State = {
   catalog: [],
@@ -37,7 +37,7 @@ async function init() {
   // Cloud sync: refresh open lists when remote data streams in; keep the header status current.
   if (window.Cloud) {
     Cloud.onAuth(() => { updateSyncUI(); if ($('syncModal').classList.contains('open')) renderSyncBody(); });
-    Cloud.onStatus(updateSyncUI);
+    if (Cloud.onStatus) Cloud.onStatus(updateSyncUI);
     // The label carries a relative time, so it has to re-draw on its own or it
     // would still read "just now" ten minutes later.
     setInterval(updateSyncUI, 15000);
@@ -2661,6 +2661,16 @@ function updateSyncUI() {
     return;
   }
 
+  // A browser can cache app.js and cloud.js separately, so it is possible to
+  // be running a new one against an old one. Say so rather than sitting on
+  // "Connecting..." forever, which is what that mismatch used to look like.
+  if (!Cloud.stats || !Cloud.pending) {
+    b.className = 'sync-btn s-warn';
+    b.innerHTML = '<i class="sync-dot"></i>Reload needed';
+    b.title = 'This page loaded a mix of old and new app files.\n'
+            + 'Press Ctrl+Shift+R (or Cmd+Shift+R) to reload fully.';
+    return;
+  }
   const st = Cloud.stats || {};
   const waiting = Cloud.pending ? Cloud.pending() : 0;
   const online = navigator.onLine;
