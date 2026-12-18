@@ -28,7 +28,8 @@
     // but not yet acknowledged by the server; lastSyncAt is the last time the
     // server actually answered, which is the only honest proof the link is up.
     stats: { inflight: 0, lastSyncAt: 0, lastError: '',
-             applyErrors: 0, listening: {}, docs: {}, staffDoc: 'unchecked' },
+             applyErrors: 0, listening: {}, docs: {}, staffDoc: 'unchecked',
+             transport: 'connecting' },
     configured() { return !!(CFG && CFG.apiKey); },
     onData(fn) { if (typeof fn === 'function') this._dataCbs.push(fn); },
     onStatus(fn) { if (typeof fn === 'function') this._statusCbs.push(fn); },
@@ -56,6 +57,7 @@
   let db = null, auth = null;
   let hooked = false;
   const unsub = {};                                  // per-collection snapshot unsubscribers
+  let watchdog = null, pollTimer = null;
   const remoteIds = {}; COLLECTIONS.forEach(c => remoteIds[c] = new Set());
 
   // Firestore doc ids can't contain / . # $ [ ] — the real id is always stored in data.id.
@@ -71,9 +73,19 @@
       Object.assign(fb, appMod, authMod, fsMod);
       const app = fb.initializeApp(CFG);
       // Offline-first: a persistent local cache survives reloads and works across tabs.
+      //
+      // experimentalAutoDetectLongPolling matters more than it looks. Firestore
+      // listeners ride a streaming WebChannel, while a one-off getDoc is an
+      // ordinary HTTPS request. Plenty of networks - office proxies, some
+      // antivirus and VPN clients, a few ISPs - pass the request and silently
+      // break the stream. The symptom is precise and baffling: reads succeed,
+      // onSnapshot never delivers and never errors, so the app waits forever
+      // for a first reply that cannot arrive. This makes the SDK probe the
+      // connection and drop to long polling when the stream will not hold.
       try {
         db = fb.initializeFirestore(app, {
           localCache: fb.persistentLocalCache({ tabManager: fb.persistentMultipleTabManager() }),
+          experimentalAutoDetectLongPolling: true,
         });
       } catch (e) {
         db = fb.getFirestore(app); // fall back to memory cache if persistence is unavailable
@@ -164,6 +176,7 @@
       signedInAs: Cloud.user ? Cloud.user.email : '(not signed in)',
       uid: Cloud.user ? Cloud.user.uid : '-',
       staffRecord: st.staffDoc,
+      transport: st.transport,
       online: navigator.onLine,
       lastServerReply: st.lastSyncAt ? new Date(st.lastSyncAt).toLocaleString('en-IN') : 'never',
       listening: COLLECTIONS.map(c => c + (st.listening[c] ? '=' + (st.docs[c] != null ? st.docs[c] : '?') : '=no')).join('  '),
@@ -175,9 +188,57 @@
     };
   };
 
+  // If the live stream never comes up, fetch the collections outright.
+  //
+  // Auto-detection handles most blocked networks, but not all, and a listener
+  // that silently never connects used to mean the device simply never saw the
+  // others' work. A plain getDocs uses the same ordinary request that already
+  // succeeds on this network, so the data always lands - every 30s rather
+  // than instantly, which is far better than never.
+  async function pollOnce() {
+    if (!db || !Cloud.user) return;
+    for (const collection of COLLECTIONS) {
+      try {
+        const snap = await fb.getDocs(fb.collection(db, collection));
+        snap.forEach(d => {
+          try {
+            const data = d.data() || {};
+            const id = data.id || d.id;
+            remoteIds[collection].add(id);
+            CDATA.applyRemote(collection, id, data);
+          } catch (e) { Cloud.stats.applyErrors++; }
+        });
+        Cloud.stats.docs[collection] = snap.size;
+        Cloud.stats.lastSyncAt = Date.now();
+        try { reconcile(collection); } catch (e) {}
+      } catch (e) {
+        Cloud.stats.lastError = 'poll-failed: ' + ((e && e.code) || e);
+      }
+    }
+    safe(fireData);
+    fireStatus();
+  }
+
+  function startFallbackPolling() {
+    if (pollTimer) return;
+    Cloud.stats.transport = 'polling (live stream blocked on this network)';
+    pollOnce();
+    pollTimer = setInterval(pollOnce, 30000);
+    fireStatus();
+  }
+
+  // Give the stream a fair chance before deciding it will not arrive.
+  function armWatchdog() {
+    clearTimeout(watchdog);
+    watchdog = setTimeout(() => {
+      if (Cloud.user && !Cloud.stats.lastSyncAt) startFallbackPolling();
+    }, 12000);
+  }
+
   function startSync() {
     if (!db) return;
     checkStaffDoc();
+    armWatchdog();
     // 1) Register the single local->cloud mirror hook (once).
     if (!hooked && window.CDATA && CDATA.onLocalChange) { CDATA.onLocalChange(pushChange); hooked = true; }
     // 2) Stream cloud->local for each collection.
@@ -192,6 +253,9 @@
             // itself as one that had never come up.
             const live = !snap.metadata.fromCache;
             if (live) {
+              if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+              clearTimeout(watchdog);
+              Cloud.stats.transport = 'live stream';
               Cloud.stats.lastSyncAt = Date.now();
               Cloud.stats.docs[collection] = snap.size;
               if (!Cloud.stats.listening[collection]) Cloud.stats.listening[collection] = true;
@@ -259,6 +323,9 @@
   }
 
   function stopSync() {
+    clearTimeout(watchdog);
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    Cloud.stats.transport = 'connecting';
     COLLECTIONS.forEach(collection => {
       if (unsub[collection]) { try { unsub[collection](); } catch (e) {} }
       unsub[collection] = null;

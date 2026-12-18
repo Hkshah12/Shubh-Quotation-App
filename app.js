@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v50'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v51'; // bump on every deploy so you can confirm you're on the latest
 // cloud.js reads this for the diagnostics readout, so it has to be reachable
 // from there and not just a file-scoped const.
 window.APP_VERSION = APP_VERSION;
@@ -2708,6 +2708,11 @@ function updateSyncUI() {
     state = 'busy';
     label = 'Connecting…';
     tip = who + '\nWaiting for the first reply from the server.';
+  } else if (/polling/.test(st.transport || '')) {
+    state = 'ok';
+    label = 'Synced · ' + agoText(st.lastSyncAt);
+    tip = who + '\nUp to date, but this network blocks the live connection, so '
+        + 'this device checks every 30 seconds instead of updating instantly.\n' + last;
   } else {
     state = 'ok';
     label = 'Synced · ' + agoText(st.lastSyncAt);
