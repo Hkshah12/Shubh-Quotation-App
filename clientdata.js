@@ -36,6 +36,10 @@
     }
   }
 
+  // How many changes are still waiting for the cloud hook - the header
+  // indicator shows this so "not synced yet" is visible rather than guessed.
+  function pendingCount() { return pending.length; }
+
   function notify(collection, op, id, data) {
     if (!changeHook) {
       // Keep only the latest state of any one record; a quote saved five times
@@ -1009,7 +1013,7 @@
     listCustomers, getCustomer, saveCustomer, deleteCustomer,
     getStock, hasStock, setStock, adjustStock, untrackStock, listInventory, inventoryMap,
     applyStockForPurchase, revertStockForPurchase,
-    onLocalChange, applyRemote, applyRemoteDelete,
+    onLocalChange, applyRemote, applyRemoteDelete, pendingCount,
     isoToday, isoFrom, displayDate,
     assetUrl, descUrl, toDataURI, buildImageMap, downloadBlob,
   };

@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v47'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v48'; // bump on every deploy so you can confirm you're on the latest
 
 const State = {
   catalog: [],
@@ -37,6 +37,10 @@ async function init() {
   // Cloud sync: refresh open lists when remote data streams in; keep the header status current.
   if (window.Cloud) {
     Cloud.onAuth(() => { updateSyncUI(); if ($('syncModal').classList.contains('open')) renderSyncBody(); });
+    Cloud.onStatus(updateSyncUI);
+    // The label carries a relative time, so it has to re-draw on its own or it
+    // would still read "just now" ten minutes later.
+    setInterval(updateSyncUI, 15000);
     Cloud.onData(() => {
       if ($('customersModal').classList.contains('open')) renderCustomersList($('custSearch').value);
       if ($('savedModal').classList.contains('open')) renderSaved();
@@ -2629,20 +2633,73 @@ function afterInventoryChange() {
 }
 
 /* ---------------- Cloud sync UI ---------------- */
+function agoText(ms) {
+  if (!ms) return '';
+  const s = Math.round((Date.now() - ms) / 1000);
+  if (s < 10) return 'just now';
+  if (s < 60) return s + 's ago';
+  const m = Math.round(s / 60);
+  if (m < 60) return m + ' min ago';
+  const h = Math.round(m / 60);
+  return h < 24 ? h + ' hr ago' : Math.round(h / 24) + ' d ago';
+}
+
+/* The header indicator answers one question: is what I just did on the other
+   devices yet? So it reports two facts it can actually prove - how many
+   changes are still waiting to go up, and when the server last answered -
+   rather than a cheerful "Synced" that was true whether or not anything
+   worked. */
 function updateSyncUI() {
   const b = $('btnSync');
   if (!b || !window.Cloud || !Cloud.configured()) { if (b) b.style.display = 'none'; return; }
   b.style.display = '';
-  if (Cloud.user) {
-    const online = navigator.onLine;
-    b.textContent = online ? '☁ Synced' : '☁ Offline';
-    b.title = 'Signed in as ' + Cloud.user.email + (online ? ' · synced across devices' : ' · offline — will sync when back online') + '. Click to manage.';
-    b.classList.add('synced');
-  } else {
-    b.textContent = '☁ Sign in';
-    b.title = 'Sign in to sync customers & quotes across your devices';
-    b.classList.remove('synced');
+
+  if (!Cloud.user) {
+    b.className = 'sync-btn';
+    b.innerHTML = '<i class="sync-dot"></i>Sign in';
+    b.title = 'Sign in to sync customers, quotes and history across your devices';
+    return;
   }
+
+  const st = Cloud.stats || {};
+  const waiting = Cloud.pending ? Cloud.pending() : 0;
+  const online = navigator.onLine;
+  const who = 'Signed in as ' + Cloud.user.email;
+  const last = st.lastSyncAt
+    ? 'Server last answered ' + agoText(st.lastSyncAt) + '.'
+    : 'No reply from the server yet.';
+  let state, label, tip;
+
+  if (!online) {
+    state = 'off';
+    label = waiting ? 'Offline · ' + waiting : 'Offline';
+    tip = who + '\nOffline. ' + (waiting
+      ? waiting + ' change' + (waiting === 1 ? '' : 's') + ' will upload when the connection returns.'
+      : 'Nothing is waiting to upload.') + '\n' + last;
+  } else if (waiting) {
+    state = 'busy';
+    label = 'Saving · ' + waiting;
+    tip = who + '\n' + waiting + ' change' + (waiting === 1 ? '' : 's')
+        + ' still going up. Keep this tab open until it clears.\n' + last;
+  } else if (st.lastError) {
+    state = 'warn';
+    label = 'Sync problem';
+    tip = who + '\nThe cloud refused the last request (' + st.lastError
+        + '). Your work is safe on this device.\n' + last;
+  } else if (!st.lastSyncAt) {
+    state = 'busy';
+    label = 'Connecting…';
+    tip = who + '\nWaiting for the first reply from the server.';
+  } else {
+    state = 'ok';
+    label = 'Synced · ' + agoText(st.lastSyncAt);
+    tip = who + '\nEverything on this device is up on the cloud.\n' + last
+        + '\n\nOther devices see it only while they have the app open.';
+  }
+
+  b.className = 'sync-btn s-' + state;
+  b.innerHTML = '<i class="sync-dot"></i>' + esc(label);
+  b.title = tip + '\n\nClick to manage.';
 }
 
 function openSync() { renderSyncBody(); $('syncModal').classList.add('open'); }

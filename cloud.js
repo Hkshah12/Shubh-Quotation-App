@@ -23,8 +23,20 @@
     _booted: false,
     _dataCbs: [],
     _authCbs: [],
+    _statusCbs: [],
+    // What the header indicator reads. inflight is writes handed to Firestore
+    // but not yet acknowledged by the server; lastSyncAt is the last time the
+    // server actually answered, which is the only honest proof the link is up.
+    stats: { inflight: 0, lastSyncAt: 0, lastError: '' },
     configured() { return !!(CFG && CFG.apiKey); },
     onData(fn) { if (typeof fn === 'function') this._dataCbs.push(fn); },
+    onStatus(fn) { if (typeof fn === 'function') this._statusCbs.push(fn); },
+    // Queued locally (cloud not ready yet) plus handed over but unacknowledged.
+    pending() {
+      let q = 0;
+      try { q = (window.CDATA && CDATA.pendingCount) ? CDATA.pendingCount() : 0; } catch (e) {}
+      return q + this.stats.inflight;
+    },
     onAuth(fn) { if (typeof fn === 'function') { this._authCbs.push(fn); if (this._booted) safe(fn, this.user); } },
     async signIn() { throw new Error('Cloud not configured'); },
     async signOut() {},
@@ -35,6 +47,7 @@
   function safe(fn, arg) { try { fn(arg); } catch (e) {} }
   function fireData() { Cloud._dataCbs.forEach(fn => safe(fn)); }
   function fireAuth() { Cloud._authCbs.forEach(fn => safe(fn, Cloud.user)); }
+  function fireStatus() { Cloud._statusCbs.forEach(fn => safe(fn)); }
 
   if (!Cloud.configured()) return; // dormant — the app runs local-only, unchanged
 
@@ -88,6 +101,20 @@
     }
   }
 
+  // A write is only "sent" once the server has acknowledged it. Counting the
+  // promises is what lets the header say "2 waiting" truthfully.
+  function track(p) {
+    Cloud.stats.inflight++;
+    fireStatus();
+    const done = (err) => {
+      Cloud.stats.inflight = Math.max(0, Cloud.stats.inflight - 1);
+      if (err) Cloud.stats.lastError = (err && err.code) || 'write-failed';
+      fireStatus();
+    };
+    try { p.then(() => done(null), done); } catch (e) { done(e); }
+    return p;
+  }
+
   // Mirror one local change up to Firestore. Offline writes are queued by Firestore itself.
   function pushChange(collection, op, id, data) {
     if (!db || !Cloud.user || COLLECTIONS.indexOf(collection) < 0 || !id) return;
@@ -96,13 +123,13 @@
       if (op === 'del') {
         // History is append-only by rule; a delete would be rejected anyway.
         if (collection === 'audit_logs') return;
-        fb.deleteDoc(ref).catch(() => {});
+        track(fb.deleteDoc(ref));
       } else {
         const payload = Object.assign({}, data, { id });
         // The audit rule checks actor_uid against the signed-in user, so stamp
         // it at push time: the entry may have been written while signed out.
         if (collection === 'audit_logs') payload.actor_uid = Cloud.user.uid;
-        fb.setDoc(ref, payload).catch(() => {});
+        track(fb.setDoc(ref, payload));
       }
     } catch (e) {}
   }
@@ -126,9 +153,18 @@
             fireData();
             // Every server snapshot, not just the first: a record written while
             // offline or signed out has no other way back up.
-            if (!snap.metadata.fromCache) reconcile(collection);
+            if (!snap.metadata.fromCache) {
+              Cloud.stats.lastSyncAt = Date.now();
+              Cloud.stats.lastError = '';
+              reconcile(collection);
+            }
+            fireStatus();
           },
-          (err) => console.warn('[cloud] snapshot error:', collection, err && err.code));
+          (err) => {
+            Cloud.stats.lastError = (err && err.code) || 'listen-failed';
+            fireStatus();
+            console.warn('[cloud] snapshot error:', collection, err && err.code);
+          });
       } catch (e) {}
     });
   }
@@ -176,8 +212,8 @@
     });
   }
 
-  window.addEventListener('online', fireAuth);
-  window.addEventListener('offline', fireAuth);
+  window.addEventListener('online', () => { fireAuth(); fireStatus(); });
+  window.addEventListener('offline', () => { fireAuth(); fireStatus(); });
 
   boot();
 })();
