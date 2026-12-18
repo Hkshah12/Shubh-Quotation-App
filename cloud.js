@@ -43,7 +43,6 @@
   let hooked = false;
   const unsub = {};                                  // per-collection snapshot unsubscribers
   const remoteIds = {}; COLLECTIONS.forEach(c => remoteIds[c] = new Set());
-  const uploaded = {};                               // collections already migrated up once
 
   // Firestore doc ids can't contain / . # $ [ ] — the real id is always stored in data.id.
   function safeKey(id) { return String(id || '').replace(/[\/.#$\[\]]/g, '_') || '_'; }
@@ -125,38 +124,54 @@
               else { remoteIds[collection].add(id); CDATA.applyRemote(collection, id, data); }
             });
             fireData();
-            if (!snap.metadata.fromCache) uploadLocalOnce(collection); // first server sync -> migrate
+            // Every server snapshot, not just the first: a record written while
+            // offline or signed out has no other way back up.
+            if (!snap.metadata.fromCache) reconcile(collection);
           },
           (err) => console.warn('[cloud] snapshot error:', collection, err && err.code));
       } catch (e) {}
     });
   }
 
-  // One-time migration: upload any pre-existing local docs that the cloud doesn't have yet.
-  // Only local-only ids are pushed, so we never clobber a newer copy already in the cloud.
-  function uploadLocalOnce(collection) {
-    if (uploaded[collection] || !Cloud.user) return;
-    uploaded[collection] = true;
+  // Push anything this device holds that the cloud does not.
+  //
+  // This used to run once per collection per session, which meant a quote
+  // saved while offline, or before sign-in, or during the seconds the SDK
+  // takes to load, stayed on this laptop for good - it was already past the
+  // one migration, and nothing looked again. Running it on every server
+  // snapshot costs a Set lookup per record and makes stranding impossible:
+  // reconnect, sign in, or simply leave the tab open, and the gap closes.
+  function localRecords(collection) {
     try {
-      let list;
-      if (collection === 'customers') list = CDATA.listCustomers().map(i => CDATA.getCustomer(i.id));
-      else if (collection === 'quotes') list = CDATA.listQuotations().map(i => CDATA.getQuotation(i.id));
-      else if (collection === 'inventory') list = CDATA.listInventory();
-      else if (collection === 'purchases') list = CDATA.listPurchases();
-      else if (collection === 'audit_logs') list = CDATA.readAudit();
-      else list = [];
-      (list || []).forEach(rec => {
-        if (!rec || !rec.id || remoteIds[collection].has(rec.id)) return;
-        pushChange(collection, 'put', rec.id, rec);
-      });
+      if (collection === 'customers') return CDATA.listCustomers().map(i => CDATA.getCustomer(i.id));
+      if (collection === 'quotes') return CDATA.listQuotations().map(i => CDATA.getQuotation(i.id));
+      if (collection === 'inventory') return CDATA.listInventory();
+      if (collection === 'purchases') return CDATA.listPurchases();
+      if (collection === 'audit_logs') return CDATA.readAudit();
     } catch (e) {}
+    return [];
+  }
+
+  function reconcile(collection) {
+    if (!Cloud.user) return;
+    let sent = 0;
+    (localRecords(collection) || []).forEach(rec => {
+      // A record the cloud already has is left alone, so a copy edited on
+      // another device is never clobbered by this device's older one. An
+      // audit entry especially: the rules forbid updating one, so re-sending
+      // it would only earn a permission error.
+      if (!rec || !rec.id || remoteIds[collection].has(rec.id)) return;
+      remoteIds[collection].add(rec.id);
+      pushChange(collection, 'put', rec.id, rec);
+      sent++;
+    });
+    if (sent) Cloud.lastPushed = { collection: collection, count: sent, at: Date.now() };
   }
 
   function stopSync() {
     COLLECTIONS.forEach(collection => {
       if (unsub[collection]) { try { unsub[collection](); } catch (e) {} }
       unsub[collection] = null;
-      uploaded[collection] = false;
       remoteIds[collection] = new Set();
     });
   }

@@ -18,9 +18,36 @@
   // cloud.js registers a single hook here; every local mutation notifies it so the change
   // can be mirrored up to the cloud. Remote changes come back via applyRemote* (which write
   // straight to localStorage WITHOUT firing the hook, so there is no echo loop).
+  //
+  // cloud.js cannot register that hook until the Firebase SDK has loaded and
+  // auth has resolved, which takes seconds. Every save in that window used to
+  // notify a hook that was still null and vanish - written locally, never sent
+  // up, and never seen by the other devices. So changes raised before the hook
+  // exists are held here and handed over the moment it registers.
   let changeHook = null;
-  function onLocalChange(fn) { changeHook = fn; }
-  function notify(collection, op, id, data) { try { changeHook && changeHook(collection, op, id, data); } catch (e) {} }
+  const pending = [];
+  const PENDING_CAP = 500;
+
+  function onLocalChange(fn) {
+    changeHook = fn;
+    while (pending.length) {
+      const c = pending.shift();
+      try { fn(c.collection, c.op, c.id, c.data); } catch (e) {}
+    }
+  }
+
+  function notify(collection, op, id, data) {
+    if (!changeHook) {
+      // Keep only the latest state of any one record; a quote saved five times
+      // before sign-in should go up once.
+      const at = pending.findIndex(c => c.collection === collection && c.id === id);
+      if (at >= 0) pending.splice(at, 1);
+      pending.push({ collection, op, id, data });
+      while (pending.length > PENDING_CAP) pending.shift();
+      return;
+    }
+    try { changeHook(collection, op, id, data); } catch (e) {}
+  }
 
   const DEFAULT_SETTINGS = {
     company: 'Shubh Enterprise',
