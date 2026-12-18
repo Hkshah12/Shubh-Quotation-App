@@ -38,6 +38,25 @@
 
   // How many changes are still waiting for the cloud hook - the header
   // indicator shows this so "not synced yet" is visible rather than guessed.
+  // localStorage throws when the device is out of room, and a quote carrying a
+  // description photo is not small. An unguarded throw here used to escape all
+  // the way out of the Firestore snapshot handler, killing the sync callback
+  // before it could record that the server had answered - which looked exactly
+  // like a connection that never came up. Writes now fail loudly in one place.
+  const storage = { full: false, lastError: '' };
+  function put(key, value) {
+    try {
+      localStorage.setItem(key, value);
+      storage.full = false;
+      return true;
+    } catch (e) {
+      storage.full = /quota|exceeded|full/i.test(String((e && e.name) || e));
+      storage.lastError = String((e && e.name) || e);
+      return false;
+    }
+  }
+  function storageState() { return { full: storage.full, lastError: storage.lastError }; }
+
   function pendingCount() { return pending.length; }
 
   function notify(collection, op, id, data) {
@@ -218,7 +237,7 @@
   // 'partial' is set automatically when only some lines of a quote are bought.
   const QUOTE_STATUSES = ['pending', 'won', 'lost', 'partial'];
   function readQuotes() { try { return JSON.parse(localStorage.getItem(LS.quotes) || '[]'); } catch (e) { return []; } }
-  function writeQuotes(a) { localStorage.setItem(LS.quotes, JSON.stringify(a)); }
+  function writeQuotes(a) { return put(LS.quotes, JSON.stringify(a)); }
   function saveQuotation(data) {
     const id = (data.quoteNo || 'quote').replace(/[^\w\-]/g, '_');
     const all = readQuotes();
@@ -283,7 +302,7 @@
   // catalogue edit can never rewrite the value of a completed sale.
   const PURCHASE_STATUSES = ['confirmed', 'delivered', 'cancelled'];
   function readPurchases() { try { return JSON.parse(localStorage.getItem(LS.purchases) || '[]'); } catch (e) { return []; } }
-  function writePurchases(a) { localStorage.setItem(LS.purchases, JSON.stringify(a)); }
+  function writePurchases(a) { return put(LS.purchases, JSON.stringify(a)); }
 
   async function nextPurchaseNo() {
     let n = parseInt(localStorage.getItem(LS.purchaseCounter) || '', 10);
@@ -449,7 +468,7 @@
   function readAudit() {
     try { return JSON.parse(localStorage.getItem(LS.audit) || '[]'); } catch (e) { return []; }
   }
-  function writeAudit(a) { localStorage.setItem(LS.audit, JSON.stringify(a)); }
+  function writeAudit(a) { return put(LS.audit, JSON.stringify(a)); }
 
   function currentActor() {
     try {
@@ -794,7 +813,7 @@
   // Repeat clients you can pick from a list instead of retyping their details each time.
   function custId(name) { return String(name || '').trim().toLowerCase().replace(/\s+/g, ' '); }
   function readCustomers() { try { return JSON.parse(localStorage.getItem(LS.customers) || '[]'); } catch (e) { return []; } }
-  function writeCustomers(a) { localStorage.setItem(LS.customers, JSON.stringify(a)); }
+  function writeCustomers(a) { return put(LS.customers, JSON.stringify(a)); }
   function listCustomers() {
     return readCustomers().slice().sort((a, b) => (a.name || '').localeCompare(b.name || ''));
   }
@@ -824,7 +843,7 @@
   // ---------- inventory (stock levels, per-device + cloud-synced) ----------
   // Simple stock list: one record per SKU. Storing a record = "this item is tracked".
   function readInventory() { try { return JSON.parse(localStorage.getItem(LS.inventory) || '[]'); } catch (e) { return []; } }
-  function writeInventory(a) { localStorage.setItem(LS.inventory, JSON.stringify(a)); }
+  function writeInventory(a) { return put(LS.inventory, JSON.stringify(a)); }
   function inventoryMap() { const m = {}; readInventory().forEach(r => { m[r.sku] = Number(r.qty) || 0; }); return m; }
   function getStock(sku) { const r = readInventory().find(x => x.id === sku); return r ? (Number(r.qty) || 0) : 0; }
   function hasStock(sku) { return readInventory().some(x => x.id === sku); }
@@ -1013,7 +1032,7 @@
     listCustomers, getCustomer, saveCustomer, deleteCustomer,
     getStock, hasStock, setStock, adjustStock, untrackStock, listInventory, inventoryMap,
     applyStockForPurchase, revertStockForPurchase,
-    onLocalChange, applyRemote, applyRemoteDelete, pendingCount,
+    onLocalChange, applyRemote, applyRemoteDelete, pendingCount, storageState,
     isoToday, isoFrom, displayDate,
     assetUrl, descUrl, toDataURI, buildImageMap, downloadBlob,
   };

@@ -1,7 +1,10 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v49'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v50'; // bump on every deploy so you can confirm you're on the latest
+// cloud.js reads this for the diagnostics readout, so it has to be reachable
+// from there and not just a file-scoped const.
+window.APP_VERSION = APP_VERSION;
 
 const State = {
   catalog: [],
@@ -2691,6 +2694,11 @@ function updateSyncUI() {
     label = 'Saving · ' + waiting;
     tip = who + '\n' + waiting + ' change' + (waiting === 1 ? '' : 's')
         + ' still going up. Keep this tab open until it clears.\n' + last;
+  } else if (CDATA.storageState && CDATA.storageState().full) {
+    state = 'warn';
+    label = 'Storage full';
+    tip = who + '\nThis device has run out of local storage, so new records cannot be '
+        + 'saved here. Open Sync -> diagnostics for details.';
   } else if (st.lastError) {
     state = 'warn';
     label = 'Sync problem';
@@ -2737,7 +2745,29 @@ function renderSyncBody() {
     box.innerHTML = `
       <p>Signed in as <b>${esc(Cloud.user.email)}</b>.</p>
       <p style="color:var(--sub);font-size:13px;">Your customers and saved quotes sync automatically across every signed-in device. Changes made offline upload as soon as you're back online.</p>
-      <button class="qc-btn" id="btnSignOut">Sign out of this device</button>`;
+      <button class="qc-btn" id="btnSignOut">Sign out of this device</button>
+      <div class="diag-wrap">
+        <button class="qc-btn ghost" id="btnDiag" type="button">Show sync diagnostics</button>
+        <pre id="diagBox" class="diag-box" hidden></pre>
+        <button class="qc-btn ghost" id="btnDiagCopy" type="button" hidden>Copy to clipboard</button>
+      </div>`;
+    const diagText = () => {
+      const d = (window.Cloud && Cloud.diagnostics) ? Cloud.diagnostics() : { error: 'unavailable' };
+      return Object.keys(d).map(k => k.replace(/([A-Z])/g, ' $1').toLowerCase().padEnd(20) + ': ' + d[k]).join('\n');
+    };
+    $('btnDiag').addEventListener('click', () => {
+      const box = $('diagBox');
+      const open = box.hidden;
+      box.textContent = diagText();
+      box.hidden = !open;
+      $('btnDiagCopy').hidden = !open;
+      $('btnDiag').textContent = open ? 'Hide sync diagnostics' : 'Show sync diagnostics';
+    });
+    $('btnDiagCopy').addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(diagText()); $('btnDiagCopy').textContent = 'Copied'; }
+      catch (e) { $('btnDiagCopy').textContent = 'Select the text above and copy'; }
+      setTimeout(() => { $('btnDiagCopy').textContent = 'Copy to clipboard'; }, 2500);
+    });
     $('btnSignOut').addEventListener('click', async () => {
       if (!confirm('Sign out on this device? Your data stays safe in the cloud and on your other devices.')) return;
       try { await Cloud.signOut(); } catch (e) {}

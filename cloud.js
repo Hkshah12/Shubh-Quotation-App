@@ -27,7 +27,8 @@
     // What the header indicator reads. inflight is writes handed to Firestore
     // but not yet acknowledged by the server; lastSyncAt is the last time the
     // server actually answered, which is the only honest proof the link is up.
-    stats: { inflight: 0, lastSyncAt: 0, lastError: '' },
+    stats: { inflight: 0, lastSyncAt: 0, lastError: '',
+             applyErrors: 0, listening: {}, docs: {}, staffDoc: 'unchecked' },
     configured() { return !!(CFG && CFG.apiKey); },
     onData(fn) { if (typeof fn === 'function') this._dataCbs.push(fn); },
     onStatus(fn) { if (typeof fn === 'function') this._statusCbs.push(fn); },
@@ -134,8 +135,49 @@
     } catch (e) {}
   }
 
+  // Every collection rule is gated on a staff/{uid} document existing. When it
+  // is missing, nothing syncs and nothing explains why, so check it outright
+  // and say so in plain words.
+  async function checkStaffDoc() {
+    if (!db || !Cloud.user) return;
+    Cloud.stats.staffDoc = 'checking';
+    try {
+      const snap = await fb.getDoc(fb.doc(db, 'staff', Cloud.user.uid));
+      if (!snap.exists()) Cloud.stats.staffDoc = 'MISSING - this account is not on the staff list';
+      else if (snap.data() && snap.data().active === false) Cloud.stats.staffDoc = 'INACTIVE - access was revoked';
+      else Cloud.stats.staffDoc = 'ok';
+    } catch (e) {
+      Cloud.stats.staffDoc = 'unreadable (' + ((e && e.code) || 'error') + ')';
+    }
+    fireStatus();
+  }
+
+  // A plain object describing exactly what sync is doing, for the Sync panel.
+  Cloud.diagnostics = function () {
+    const st = Cloud.stats;
+    let store = {};
+    try { store = (window.CDATA && CDATA.storageState) ? CDATA.storageState() : {}; } catch (e) {}
+    let bytes = 0;
+    try { for (const k in localStorage) if (k.indexOf('shubh_') === 0) bytes += (localStorage[k] || '').length; } catch (e) {}
+    return {
+      appVersion: (window.APP_VERSION || '?'),
+      signedInAs: Cloud.user ? Cloud.user.email : '(not signed in)',
+      uid: Cloud.user ? Cloud.user.uid : '-',
+      staffRecord: st.staffDoc,
+      online: navigator.onLine,
+      lastServerReply: st.lastSyncAt ? new Date(st.lastSyncAt).toLocaleString('en-IN') : 'never',
+      listening: COLLECTIONS.map(c => c + (st.listening[c] ? '=' + (st.docs[c] != null ? st.docs[c] : '?') : '=no')).join('  '),
+      waitingToUpload: Cloud.pending(),
+      writesRejected: st.applyErrors,
+      lastError: st.lastError || 'none',
+      localStorageUsed: Math.round(bytes / 1024) + ' KB' + (store.full ? '  (FULL)' : ''),
+      storageError: store.lastError || 'none',
+    };
+  };
+
   function startSync() {
     if (!db) return;
+    checkStaffDoc();
     // 1) Register the single local->cloud mirror hook (once).
     if (!hooked && window.CDATA && CDATA.onLocalChange) { CDATA.onLocalChange(pushChange); hooked = true; }
     // 2) Stream cloud->local for each collection.
@@ -144,20 +186,32 @@
       try {
         unsub[collection] = fb.onSnapshot(fb.collection(db, collection),
           (snap) => {
+            // Record the round-trip FIRST. Anything below can throw - a full
+            // disk, one malformed record - and when it did, the handler died
+            // before reaching this line, so a working connection reported
+            // itself as one that had never come up.
+            const live = !snap.metadata.fromCache;
+            if (live) {
+              Cloud.stats.lastSyncAt = Date.now();
+              Cloud.stats.docs[collection] = snap.size;
+              if (!Cloud.stats.listening[collection]) Cloud.stats.listening[collection] = true;
+            }
+            // One unusable document must not stop the other hundred applying.
             snap.docChanges().forEach(ch => {
-              const data = ch.doc.data() || {};
-              const id = data.id || ch.doc.id;
-              if (ch.type === 'removed') { remoteIds[collection].delete(id); CDATA.applyRemoteDelete(collection, id); }
-              else { remoteIds[collection].add(id); CDATA.applyRemote(collection, id, data); }
+              try {
+                const data = ch.doc.data() || {};
+                const id = data.id || ch.doc.id;
+                if (ch.type === 'removed') { remoteIds[collection].delete(id); CDATA.applyRemoteDelete(collection, id); }
+                else { remoteIds[collection].add(id); CDATA.applyRemote(collection, id, data); }
+              } catch (e) {
+                Cloud.stats.applyErrors++;
+                Cloud.stats.lastError = 'apply-failed: ' + ((e && e.name) || e);
+              }
             });
-            fireData();
+            safe(fireData);
             // Every server snapshot, not just the first: a record written while
             // offline or signed out has no other way back up.
-            if (!snap.metadata.fromCache) {
-              Cloud.stats.lastSyncAt = Date.now();
-              Cloud.stats.lastError = '';
-              reconcile(collection);
-            }
+            if (live) { try { reconcile(collection); } catch (e) {} }
             fireStatus();
           },
           (err) => {
