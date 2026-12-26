@@ -101,7 +101,23 @@
         fb.sendPasswordResetEmail(auth, String(email || '').trim());
 
       fb.onAuthStateChanged(auth, (u) => {
+        const was = Cloud.user && Cloud.user.email;
         Cloud.user = u ? { email: u.email, uid: u.uid } : null;
+        // Who was at the keyboard is half of "who changed this", so the
+        // sessions themselves are part of the history.
+        try {
+          if (u && !was) {
+            CDATA.logAudit('auth.signin', {
+              entity: 'session', entityId: u.uid, ref: u.email,
+              summary: u.email + ' signed in on this device',
+            });
+          } else if (!u && was) {
+            CDATA.logAudit('auth.signout', {
+              entity: 'session', entityId: 'session', ref: was,
+              summary: was + ' signed out on this device',
+            });
+          }
+        } catch (e) {}
         if (u) startSync(); else stopSync();
         Cloud._booted = true;
         fireAuth();
@@ -141,7 +157,17 @@
         const payload = Object.assign({}, data, { id });
         // The audit rule checks actor_uid against the signed-in user, so stamp
         // it at push time: the entry may have been written while signed out.
-        if (collection === 'audit_logs') payload.actor_uid = Cloud.user.uid;
+        // When that re-stamps somebody else's entry - an offline change now
+        // being uploaded by whoever signed in next - say so, rather than
+        // quietly reassigning the act to the uploader. The actor name itself
+        // is never touched.
+        if (collection === 'audit_logs') {
+          if (payload.actor_uid && payload.actor_uid !== Cloud.user.uid) {
+            payload.recorded_uid = payload.actor_uid;
+            payload.uploaded_by = Cloud.user.email || Cloud.user.uid;
+          }
+          payload.actor_uid = Cloud.user.uid;
+        }
         track(fb.setDoc(ref, payload));
       }
     } catch (e) {}

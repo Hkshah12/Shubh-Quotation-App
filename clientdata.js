@@ -165,11 +165,29 @@
     return Object.assign({}, base, over);
   }
   async function saveSettings(patch) {
+    const before = await getSettings();
     let over = {};
     try { over = JSON.parse(localStorage.getItem(LS.settings) || '{}'); } catch (e) {}
     const merged = Object.assign(over, patch);
-    localStorage.setItem(LS.settings, JSON.stringify(merged));
-    return getSettings();
+    put(LS.settings, JSON.stringify(merged));
+    const after = await getSettings();
+    // Company details, the GST rate and the terms all print on the document a
+    // customer receives, so a change to them belongs in the history as much as
+    // a change to a price does.
+    const changes = diffFields(before, after, Object.keys(patch || {}))
+      .filter(c => c.field !== 'logo');
+    if (changes.length) {
+      logAudit('settings.changed', {
+        entity: 'settings', entityId: 'settings', ref: 'Settings',
+        summary: diffText(changes), changes: changes,
+      });
+    } else if ((patch || {}).logo !== undefined && before.logo !== after.logo) {
+      logAudit('settings.changed', {
+        entity: 'settings', entityId: 'settings', ref: 'Settings',
+        summary: 'Changed the company logo',
+      });
+    }
+    return after;
   }
 
   // ---------- quote number ----------
@@ -257,6 +275,37 @@
     arr.push(rec);
     writeQuotes(arr);
     notify('quotes', 'put', id, rec);
+    // A draft autosaves on a timer; logging each keystroke pass would bury the
+    // real history under noise, so drafts are recorded only once they become a
+    // numbered quotation.
+    if (!rec.isDraft) {
+      const flat = (r) => r && ({
+        client: (r.client && r.client.name) || '',
+        grandTotal: (r.totals && r.totals.grandTotal) || 0,
+        lines: (r.items || []).length,
+        dateISO: r.dateISO || '',
+      });
+      const changes = prev && !prev.isDraft
+        ? diffFields(flat(prev), flat(rec), ['client', 'lines', 'grandTotal', 'dateISO'])
+        : [];
+      const who = (rec.client && rec.client.name) || 'no customer yet';
+      if (!prev || prev.isDraft) {
+        logAudit('quote.created', {
+          entity: 'quote', entityId: id, ref: rec.quoteNo,
+          summary: 'Quotation for ' + who + ' \u2014 ' + (rec.items || []).length
+                 + ' line' + ((rec.items || []).length === 1 ? '' : 's') + ', total '
+                 + Number((rec.totals && rec.totals.grandTotal) || 0).toFixed(2),
+          total: (rec.totals && rec.totals.grandTotal) || 0,
+        });
+      } else if (changes.length) {
+        logAudit('quote.edited', {
+          entity: 'quote', entityId: id, ref: rec.quoteNo,
+          summary: 'Quotation for ' + who + ': ' + diffText(changes),
+          changes: changes,
+          total: (rec.totals && rec.totals.grandTotal) || 0,
+        });
+      }
+    }
     return { ok: true, id };
   }
   function listQuotations() {
@@ -276,10 +325,12 @@
   }
   function getQuotation(id) { return readQuotes().find(q => q.id === id) || null; }
   // Update only the lifecycle fields (status / follow-up) of a saved quote, in place.
-  function updateQuotationMeta(id, patch) {
+  function updateQuotationMeta(id, patch, opts) {
+    opts = opts || {};
     const arr = readQuotes();
     const q = arr.find(x => x.id === id);
     if (!q) return { ok: false };
+    const before = { status: q.status, followUp: q.followUp, dateISO: q.dateISO };
     if (patch.status !== undefined && QUOTE_STATUSES.indexOf(patch.status) >= 0) q.status = patch.status;
     if (patch.followUp !== undefined) q.followUp = patch.followUp || '';
     if (patch.dateISO) {
@@ -288,11 +339,28 @@
     }
     writeQuotes(arr);
     notify('quotes', 'put', id, q);
+    const changes = diffFields(before, q, ['status', 'followUp', 'dateISO']);
+    if (changes.length && !opts.silent) {
+      logAudit('quote.status', {
+        entity: 'quote', entityId: id, ref: q.quoteNo,
+        summary: ((q.client && q.client.name) || 'Quotation') + ': ' + diffText(changes),
+        changes: changes,
+      });
+    }
     return { ok: true };
   }
   function deleteQuotation(id) {
+    const gone = getQuotation(id);
     writeQuotes(readQuotes().filter(q => q.id !== id));
     notify('quotes', 'del', id);
+    if (gone && !gone.isDraft) {
+      logAudit('quote.deleted', {
+        entity: 'quote', entityId: id, ref: gone.quoteNo,
+        summary: 'Deleted the quotation for ' + ((gone.client && gone.client.name) || 'a customer')
+               + ', total ' + Number((gone.totals && gone.totals.grandTotal) || 0).toFixed(2),
+        total: (gone.totals && gone.totals.grandTotal) || 0,
+      });
+    }
     return { ok: true };
   }
 
@@ -478,6 +546,44 @@
     return { name: 'this device (not signed in)', uid: '' };
   }
 
+  // ---------- what actually changed ----------
+  // "Customer edited" tells you nothing a week later. The point of a history
+  // is the field and the two values, so every edit entry carries a diff and
+  // the row reads "phone 98250 11111 -> 98250 22222".
+  const FIELD_LABEL = {
+    name: 'name', contact: 'contact', phone: 'phone', email: 'email/GSTIN',
+    address: 'address', status: 'status', followUp: 'follow-up', qty: 'quantity',
+    unit_cost: 'cost/unit', unit_price_net: 'selling/unit', date_iso: 'date',
+    sku: 'SKU', price: 'price', reorder: 'reorder level', gstPercent: 'GST %',
+    gstEnabled: 'GST', company: 'company', tagline: 'tagline', terms: 'terms',
+    quoteNo: 'quotation no.', client: 'customer', grandTotal: 'total',
+  };
+
+  function shown(v) {
+    if (v === null || v === undefined || v === '') return '(empty)';
+    if (v === true) return 'on';
+    if (v === false) return 'off';
+    if (typeof v === 'number') return String(Math.round(v * 100) / 100);
+    return String(v);
+  }
+
+  // Compares only the fields named, so an internal bookkeeping field such as
+  // savedAt never shows up as a change the operator made.
+  function diffFields(before, after, fields) {
+    const out = [];
+    (fields || []).forEach(f => {
+      const a = before ? before[f] : undefined;
+      const b = after ? after[f] : undefined;
+      if (shown(a) === shown(b)) return;
+      out.push({ field: f, label: FIELD_LABEL[f] || f, from: shown(a), to: shown(b) });
+    });
+    return out;
+  }
+
+  function diffText(changes) {
+    return (changes || []).map(c => c.label + ' ' + c.from + ' \u2192 ' + c.to).join('; ');
+  }
+
   function logAudit(action, entry) {
     const who = currentActor();
     const now = Date.now();
@@ -651,9 +757,22 @@
       if (bought > 0) anyBought = true;
       if (bought < (Number(it.qty) || 0)) anyOpen = true;
     });
+    const was = quote.status;
     quote.status = anyBought ? (anyOpen ? 'partial' : 'won') : quote.status;
     writeQuotes(arr);
     notify('quotes', 'put', quoteId, quote);
+    // Recording a sale moves the quotation to won or part-bought on its own.
+    // Nobody typed that, so it is logged as derived rather than left to look
+    // like someone changed the status by hand.
+    if (was !== quote.status) {
+      logAudit('quote.status', {
+        entity: 'quote', entityId: quoteId, ref: quote.quoteNo, derived: true,
+        summary: ((quote.client && quote.client.name) || 'Quotation')
+               + ': status ' + shown(was) + ' \u2192 ' + shown(quote.status)
+               + ' (automatically, from the sales recorded against it)',
+        changes: [{ field: 'status', label: 'status', from: shown(was), to: shown(quote.status) }],
+      });
+    }
   }
 
   /* Re-record an existing purchase.
@@ -695,6 +814,15 @@
     const beforeTotal = Number(rec.total_amount) || 0;
     const beforeLines = (rec.items || []).length;
     const beforeDate = rec.date_iso || '';
+    // Keep each line's figures, not just the totals. Correcting a cost from
+    // 120 to 130 leaves the sale total untouched, and the old summary called
+    // that "figures unchanged" - which is the opposite of what a history is
+    // for, since cost is exactly the number someone might quietly alter.
+    const beforeByLine = {};
+    (rec.items || []).forEach(l => {
+      beforeByLine[l.line] = { name: l.name, qty: l.qty,
+                               unit_cost: l.unit_cost, unit_price_net: l.unit_price_net };
+    });
 
     revertStockForPurchase(rec);
     const moved = applyStockForPurchase(lines);
@@ -720,6 +848,21 @@
     notify('purchases', 'put', rec.id, rec);
 
     const changes = [];
+    const fieldChanges = [];
+    lines.forEach(l => {
+      const was = beforeByLine[l.line];
+      const label = (l.name || ('line ' + (l.line + 1))).slice(0, 28);
+      if (!was) { changes.push('added ' + label); return; }
+      diffFields(was, l, ['qty', 'unit_cost', 'unit_price_net']).forEach(c => {
+        fieldChanges.push({ field: c.field, label: label + ' ' + c.label, from: c.from, to: c.to });
+      });
+    });
+    Object.keys(beforeByLine).forEach(k => {
+      if (!lines.some(l => String(l.line) === String(k))) {
+        changes.push('removed ' + (beforeByLine[k].name || ('line ' + (Number(k) + 1))).slice(0, 28));
+      }
+    });
+    changes.push.apply(changes, fieldChanges.map(c => c.label + ' ' + c.from + ' \u2192 ' + c.to));
     if (beforeLines !== lines.length) changes.push(beforeLines + ' \u2192 ' + lines.length + ' lines');
     if (Math.abs(beforeTotal - newTotal) > 0.005) {
       changes.push('total ' + beforeTotal.toFixed(2) + ' \u2192 ' + newTotal.toFixed(2));
@@ -731,6 +874,7 @@
     logAudit('purchase.edited', {
       entity: 'purchase', entityId: rec.id, ref: rec.purchaseNo,
       summary: changes.length ? ('Re-recorded: ' + changes.join(', ')) : 'Re-recorded, figures unchanged',
+      changes: fieldChanges,
       total: newTotal, date_iso: rec.date_iso,
     });
 
@@ -828,15 +972,40 @@
       contact: (cust.contact || '').trim(), phone: (cust.phone || '').trim(),
       email: (cust.email || '').trim(), address: (cust.address || '').trim(),
     };
+    const prev = getCustomer(id);
     const arr = readCustomers().filter(c => c.id !== id);
     arr.push(rec);
     writeCustomers(arr);
     notify('customers', 'put', id, rec);
+    const FIELDS = ['name', 'contact', 'phone', 'email', 'address'];
+    if (!prev) {
+      logAudit('customer.created', {
+        entity: 'customer', entityId: id, ref: name,
+        summary: 'Added ' + name + (rec.phone ? ' \u00b7 ' + rec.phone : ''),
+      });
+    } else {
+      const changes = diffFields(prev, rec, FIELDS);
+      if (changes.length) {
+        logAudit('customer.edited', {
+          entity: 'customer', entityId: id, ref: name,
+          summary: name + ': ' + diffText(changes),
+          changes: changes,
+        });
+      }
+    }
     return { ok: true, id };
   }
   function deleteCustomer(id) {
+    const gone = getCustomer(id);
     writeCustomers(readCustomers().filter(c => c.id !== id));
     notify('customers', 'del', id);
+    if (gone) {
+      logAudit('customer.deleted', {
+        entity: 'customer', entityId: id, ref: gone.name,
+        summary: 'Removed ' + gone.name + ' from the customer list'
+               + (gone.phone ? ' (' + gone.phone + ')' : ''),
+      });
+    }
     return { ok: true };
   }
 
@@ -848,18 +1017,32 @@
   function getStock(sku) { const r = readInventory().find(x => x.id === sku); return r ? (Number(r.qty) || 0) : 0; }
   function hasStock(sku) { return readInventory().some(x => x.id === sku); }
   function listInventory() { return readInventory().slice().sort((a, b) => (a.sku || '').localeCompare(b.sku || '')); }
-  function setStock(sku, qty) {
+  // opts.silent is for stock a sale moved on its own: the sale entry already
+  // records what came off the shelf, and a second line per SKU would bury it.
+  function setStock(sku, qty, opts) {
     if (!sku) return { ok: false };
+    opts = opts || {};
     const id = sku;
     const q = Math.max(0, Math.floor(Number(qty) || 0));
+    const had = hasStock(sku) ? getStock(sku) : null;
     const rec = { id, sku, qty: q, updatedAt: Date.now() };
     const arr = readInventory().filter(x => x.id !== id);
     arr.push(rec);
     writeInventory(arr);
     notify('inventory', 'put', id, rec);
+    if (!opts.silent && had !== q) {
+      logAudit(had === null ? 'stock.created' : 'stock.edited', {
+        entity: 'inventory', entityId: id, ref: sku,
+        summary: had === null
+          ? 'Started tracking ' + sku + ' at ' + q + ' in stock'
+          : sku + ': stock ' + had + ' \u2192 ' + q
+            + ' (' + (q > had ? '+' : '') + (q - had) + ')',
+        changes: had === null ? [] : [{ field: 'qty', label: 'stock', from: String(had), to: String(q) }],
+      });
+    }
     return { ok: true, id, qty: q };
   }
-  function adjustStock(sku, delta) { return setStock(sku, getStock(sku) + (Number(delta) || 0)); }
+  function adjustStock(sku, delta, opts) { return setStock(sku, getStock(sku) + (Number(delta) || 0), opts); }
 
   /* Take stock off the shelf for a purchase.
 
@@ -879,7 +1062,7 @@
       const have = getStock(sku);
       const take = Math.min(have, want);
       if (take > 0) {
-        setStock(sku, have - take);
+        setStock(sku, have - take, { silent: true });
         applied[sku] = (applied[sku] || 0) + take;
       }
       if (want > take) short[sku] = (short[sku] || 0) + (want - take);
@@ -896,13 +1079,20 @@
     Object.keys(applied).forEach(sku => {
       if (!hasStock(sku)) return;
       const n = Number(applied[sku]) || 0;
-      if (n > 0) { setStock(sku, getStock(sku) + n); restored += n; }
+      if (n > 0) { setStock(sku, getStock(sku) + n, { silent: true }); restored += n; }
     });
     return restored;
   }
   function untrackStock(sku) {
+    const had = hasStock(sku) ? getStock(sku) : null;
     writeInventory(readInventory().filter(x => x.id !== sku));
     notify('inventory', 'del', sku);
+    if (had !== null) {
+      logAudit('stock.deleted', {
+        entity: 'inventory', entityId: sku, ref: sku,
+        summary: 'Stopped tracking ' + sku + ' (was ' + had + ' in stock)',
+      });
+    }
     return { ok: true };
   }
 

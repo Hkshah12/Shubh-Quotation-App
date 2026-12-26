@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v51'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v52'; // bump on every deploy so you can confirm you're on the latest
 // cloud.js reads this for the diagnostics readout, so it has to be reachable
 // from there and not just a file-scoped const.
 window.APP_VERSION = APP_VERSION;
@@ -372,6 +372,9 @@ function bindUI() {
   $('btnHistClose').addEventListener('click', closeHistory);
   $('btnHistExport').addEventListener('click', exportHistory);
   $('histChips').addEventListener('click', onHistClick);
+  // The people bar is a sibling of the chips, so it needs its own binding;
+  // without this the person filter renders but never filters.
+  if ($('histWho')) $('histWho').addEventListener('click', onHistClick);
   $('histSearch').addEventListener('input', renderHistory);
   // Payments
   $('btnPayments').addEventListener('click', openPayments);
@@ -1319,17 +1322,35 @@ function onInventoryChange(e) {
 
 const HIST_FILTERS = [
   { key: 'all',       label: 'Everything' },
+  { key: 'quote',     label: 'Quotations' },
   { key: 'purchase',  label: 'Sales' },
   { key: 'payment',   label: 'Payments' },
+  { key: 'customer',  label: 'Customers' },
+  { key: 'stock',     label: 'Stock' },
+  { key: 'settings',  label: 'Settings' },
+  { key: 'auth',      label: 'Sign-ins' },
   { key: 'deleted',   label: 'Deletions' },
 ];
 
 const ACTION_LABEL = {
+  'quote.created':     'Quotation created',
+  'quote.edited':      'Quotation edited',
+  'quote.status':      'Quotation status',
+  'quote.deleted':     'Quotation deleted',
   'purchase.recorded': 'Sale recorded',
   'purchase.edited':   'Sale re-recorded',
   'purchase.deleted':  'Sale deleted',
   'payment.received':  'Payment received',
   'payment.removed':   'Receipt removed',
+  'customer.created':  'Customer added',
+  'customer.edited':   'Customer edited',
+  'customer.deleted':  'Customer removed',
+  'stock.created':     'Stock tracked',
+  'stock.edited':      'Stock changed',
+  'stock.deleted':     'Stock untracked',
+  'settings.changed':  'Settings changed',
+  'auth.signin':       'Signed in',
+  'auth.signout':      'Signed out',
 };
 
 function openHistory() { setView('history'); }
@@ -1339,6 +1360,12 @@ function histMatchesFilter(r, key) {
   if (key === 'all') return true;
   if (key === 'deleted') return /deleted|removed/.test(r.action || '');
   return String(r.action || '').startsWith(key);
+}
+
+/* "Who changed this" is only answerable if you can isolate one person, so the
+   people are listed and any one of them can be singled out. */
+function histMatchesWho(r, who) {
+  return !who || String(r.actor || '') === who;
 }
 
 function renderHistory() {
@@ -1352,7 +1379,20 @@ function renderHistory() {
     `<button class="chip ${State.histFilter === f.key ? 'active' : ''}" data-histf="${f.key}">${f.label}</button>`).join('');
 
   const all = CDATA.listAudit('');
-  const rows = CDATA.listAudit(q).filter(r => histMatchesFilter(r, State.histFilter));
+  const rows = CDATA.listAudit(q)
+    .filter(r => histMatchesFilter(r, State.histFilter))
+    .filter(r => histMatchesWho(r, State.histWho));
+
+  // One button per person who has touched the data, so a single operator's
+  // work can be read on its own.
+  const people = [...new Set(all.map(r => r.actor).filter(Boolean))].sort();
+  const whoBar = $('histWho');
+  if (whoBar) {
+    whoBar.innerHTML = people.length < 2 ? '' :
+      `<span class="hw-label">Who</span>` +
+      `<button class="chip ${!State.histWho ? 'active' : ''}" data-histwho="">Everyone</button>` +
+      people.map(p => `<button class="chip ${State.histWho === p ? 'active' : ''}" data-histwho="${esc(p)}">${esc(p)}</button>`).join('');
+  }
 
   const stats = $('histStats');
   if (stats) {
@@ -1395,14 +1435,21 @@ function renderHistory() {
             <div class="hr-top"><span class="hr-act">${esc(ACTION_LABEL[r.action] || r.action)}</span>
               ${r.ref ? `<b>${esc(r.ref)}</b>` : ''}</div>
             <div class="hr-sum">${esc(r.summary || '')}</div>
+            ${(r.changes && r.changes.length) ? `<div class="hr-diff">${r.changes.map(c =>
+                `<span class="hd"><em>${esc(c.label)}</em><s>${esc(c.from)}</s><i>\u2192</i><b>${esc(c.to)}</b></span>`
+              ).join('')}</div>` : ''}
           </div>
-          <div class="hr-who" title="${esc(r.actor || '')}">${esc(r.actor || 'unknown')}</div>
+          <div class="hr-who" title="${esc(r.actor || '')}${r.uploaded_by ? ' \u00b7 uploaded by ' + esc(r.uploaded_by) : ''}">
+            ${esc(r.actor || 'unknown')}${r.derived ? '<span class="hr-auto" title="Done by the app, not typed by anyone">auto</span>' : ''}
+          </div>
         </div>`;
       }).join('')}
     </div>`).join('');
 }
 
 function onHistClick(e) {
+  const w = e.target.closest('[data-histwho]');
+  if (w) { State.histWho = w.dataset.histwho || ''; renderHistory(); return; }
   const f = e.target.closest('[data-histf]');
   if (!f) return;
   State.histFilter = f.dataset.histf;
@@ -1412,7 +1459,8 @@ function onHistClick(e) {
 /* A printable history sheet, same pattern as the stock sheet. */
 function exportHistory() {
   const rows = CDATA.listAudit(($('histSearch') && $('histSearch').value) || '')
-    .filter(r => histMatchesFilter(r, State.histFilter));
+    .filter(r => histMatchesFilter(r, State.histFilter))
+    .filter(r => histMatchesWho(r, State.histWho));
   if (!rows.length) return alert('Nothing in the history to export yet.');
   const s = State.settings;
   const today = CDATA.displayDate(CDATA.isoToday(), 'long');
