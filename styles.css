@@ -812,7 +812,10 @@ body.pay-mode #paymentsView { display: flex; grid-column: 1 / -1; }
   body * { visibility: hidden; }
   #printDoc, #printDoc * { visibility: visible; }
   #printDoc { display:block; position: absolute; left:0; top:0; width:100%; }
-  @page { size: A4; margin: 14mm; }
+  /* The quotation carries its own @page (A4 portrait, 12mm) from quotedoc's
+     pageCSS, injected with the document. This is only the floor for any
+     other on-page print, and must not fight it. */
+  @page { size: A4 portrait; margin: 12mm 0; }
 }
 
 /* Scrollbar */

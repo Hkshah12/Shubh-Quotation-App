@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v53'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v54'; // bump on every deploy so you can confirm you're on the latest
 // cloud.js reads this for the diagnostics readout, so it has to be reachable
 // from there and not just a file-scoped const.
 window.APP_VERSION = APP_VERSION;

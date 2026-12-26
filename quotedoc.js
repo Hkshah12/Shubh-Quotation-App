@@ -210,18 +210,18 @@
     </table>`;
   }
 
-  // Full standalone HTML document saved to the company folder
-  function buildStandalone(opts) {
-    const p = buildParts(opts);
-    const clientName = (opts.client && opts.client.name) || 'Unnamed Client';
-    return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"/>
-<title>Quotation ${esc(opts.quoteNo)} — ${esc(clientName)}</title>
-<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:wght@400;500;600;700;800&family=Figtree:wght@400;600;700;800&display=swap" rel="stylesheet">
-<style>
-  ${p.css}
+  /* ---------- Page + print rules ----------
+     ONE stylesheet, shared by every route that produces the quotation: the
+     standalone tab (laptop), the same-page fallback (phones, where the blob
+     tab is blocked) and the preview tooling. They used to diverge - the
+     fallback fell through to the app's own print CSS, so a quote exported
+     from a phone came out with different margins, no full-bleed bands and,
+     in Chrome, no red at all. Keep this the single source of truth. */
+  function pageCSS() {
+    return `
   /* force backgrounds/colours to print (Chrome strips them by default) */
   * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
-  @page { size: A4; margin: 12mm 0; }  /* top/bottom margins for a normal-page look; full-bleed sides */
+  @page { size: A4 portrait; margin: 12mm 0; }  /* top/bottom margins for a normal-page look; full-bleed sides */
   html,body { margin:0; }
   body { background:#EDE7D8; padding:24px; }
   .sheet { max-width:800px; margin:0 auto; background:#fff; box-shadow:0 8px 30px rgba(120,30,20,.16); }
@@ -242,7 +242,21 @@
     table.items thead { display:table-header-group; }
     table.items tr { page-break-inside:avoid; }
     .descpages { break-before: page; page-break-before: always; break-inside: avoid; }
+  }`;
   }
+
+  // Full standalone HTML document saved to the company folder
+  function buildStandalone(opts) {
+    const p = buildParts(opts);
+    const clientName = (opts.client && opts.client.name) || 'Unnamed Client';
+    return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"/>
+<title>Quotation ${esc(opts.quoteNo)} — ${esc(clientName)}</title>
+<meta name="viewport" content="width=848, initial-scale=1"/>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:wght@400;500;600;700;800&family=Figtree:wght@400;600;700;800&display=swap" rel="stylesheet">
+<style>
+  ${p.css}
+  ${pageCSS()}
 </style></head>
 <body>
   <div class="toolbar">
@@ -250,14 +264,25 @@
     <span>Tip: choose <b>“Save as PDF”</b> as the destination to email this quotation.</span>
   </div>
   <div class="sheet">${frameHTML(p)}${descriptionSectionHTML(opts)}</div>
-  <script>window.addEventListener('load',function(){setTimeout(function(){window.print();},600);});<\/script>
+  <script>
+  (function(){
+    var done=false;
+    function go(){ if(done) return; done=true; setTimeout(function(){window.print();},120); }
+    window.addEventListener('load',function(){
+      /* Print once the webfonts are in, so the laptop and the phone render the
+         same faces. The timeout is the backstop for a slow or offline phone. */
+      if (document.fonts && document.fonts.ready) { document.fonts.ready.then(go); }
+      setTimeout(go, 2500);
+    });
+  })();
+<\/script>
 </body></html>`;
   }
 
   // For the on-page (pop-up-blocked) fallback
   function buildFallback(opts) {
     const p = buildParts(opts);
-    return `<style>${p.css}</style>${frameHTML(p)}${descriptionSectionHTML(opts)}`;
+    return `<style>${p.css}${pageCSS()}</style>${frameHTML(p)}${descriptionSectionHTML(opts)}`;
   }
 
   // ---------- Editable Word (.doc) document ----------
@@ -407,6 +432,8 @@
     return `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
 <head><meta charset="utf-8"/>
 <title>Quotation ${esc(opts.quoteNo)} — ${esc(clientName)}</title>
+<meta name="viewport" content="width=848, initial-scale=1"/>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <!--[if gte mso 9]><xml><w:WordDocument><w:View>Print</w:View><w:Zoom>100</w:Zoom></w:WordDocument></xml><![endif]-->
 <style>
   /* Explicit 4-value margins — Word ignores the "12mm 0" shorthand and reverts to its
