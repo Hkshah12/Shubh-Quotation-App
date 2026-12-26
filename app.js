@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v54'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v55'; // bump on every deploy so you can confirm you're on the latest
 // cloud.js reads this for the diagnostics readout, so it has to be reachable
 // from there and not just a file-scoped const.
 window.APP_VERSION = APP_VERSION;
@@ -502,6 +502,58 @@ function todayISO() {
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
 }
 // A quote needs chasing when it is still pending and its follow-up date is today or earlier.
+/* ---------------- Origin stamp ----------------
+   "Created 26 Dec 2026, 4:32 pm IST" rather than a bare date, so a quotation
+   can be checked against a conversation or an email later.
+
+   It is rendered in the zone of the device that WROTE it, not the zone of the
+   device reading it. Otherwise the same quote reads 4:32pm on the office
+   laptop and 11:02am to anyone opening it while travelling, and nobody can
+   tell which figure is the real one. */
+function tzLabel(offsetMin) {
+  if (offsetMin === undefined || offsetMin === null || isNaN(offsetMin)) return '';
+  const sign = offsetMin < 0 ? '-' : '+';
+  const a = Math.abs(offsetMin);
+  return 'UTC' + sign + String(Math.floor(a / 60)).padStart(2, '0') + ':' + String(a % 60).padStart(2, '0');
+}
+
+function stampText(ms, tz, offsetMin) {
+  if (!ms) return '';
+  const base = { day: 'numeric', month: 'short', year: 'numeric',
+                 hour: 'numeric', minute: '2-digit', hour12: true };
+  // A stored IANA zone gives both the right clock reading and its short name
+  // (IST, GMT+4). Without one - a record written before this was captured -
+  // fall back to the reader's own zone and say so at the call site.
+  if (tz) {
+    try {
+      return new Intl.DateTimeFormat('en-IN',
+        Object.assign({}, base, { timeZone: tz, timeZoneName: 'short' })).format(new Date(ms));
+    } catch (e) { /* unknown zone id: fall through */ }
+  }
+  const local = new Intl.DateTimeFormat('en-IN', base).format(new Date(ms));
+  const zone = tzLabel(offsetMin);
+  return zone ? (local + ' ' + zone) : local;
+}
+
+/* The line under a saved quote. "Last saved" is only worth the space once it
+   says something the created stamp does not - a different moment, a different
+   person, or a different place. */
+function originLine(q) {
+  const made = stampText(q.createdAt, q.createdTZ, q.createdOffset);
+  if (!made) return '';
+  const bits = ['Created ' + esc(made)];
+  if (q.createdBy) bits.push('by ' + esc(q.createdBy));
+  const edited = q.savedAt && q.createdAt && (q.savedAt - q.createdAt > 60000);
+  if (edited) {
+    const last = stampText(q.savedAt, q.savedTZ, q.savedOffset);
+    let tail = 'last saved ' + esc(last);
+    if (q.savedBy && q.savedBy !== q.createdBy) tail += ' by ' + esc(q.savedBy);
+    bits.push(tail);
+  }
+  const unknown = !q.createdTZ;
+  return `<div class="qc-stamp"${unknown ? ' title="This quotation predates time-zone recording, so it is shown in this device\'s time zone."' : ''}>${bits.join(' \u00b7 ')}${unknown ? ' <em>(this device\'s time zone)</em>' : ''}</div>`;
+}
+
 function isFollowDue(q) { return (q.status || 'pending') === 'pending' && !!q.followUp && q.followUp <= todayISO(); }
 
 // Next revision number for a quote, e.g. SE/2026/0012 -> SE/2026/0012-R1 -> -R2 …
@@ -773,6 +825,7 @@ function renderSaved() {
       <div class="qc-top">
         <div class="qc-idline"><b>${q.isDraft ? 'Unsent draft' : esc(q.quoteNo || q.id)}</b>${q.isDraft ? '<span class="qc-draft">Draft</span>' : ''}<span class="qc-badge s-${st}">${statusLabel(st)}</span>${isFollowDue(q) ? `<span class="qc-due">⏰ Follow-up due</span>` : ''}</div>
         <div class="qc-metaline">${esc(q.client || '—')} · ${esc(q.date || '')} · ${fmt(q.total || 0)}</div>
+        ${originLine(q)}
       </div>
       <div class="qc-controls">
         <label class="qc-field">Quotation date<input type="date" data-qdate="${esc(q.id)}" value="${esc(q.dateISO || '')}" title="The date printed on the document. Change it to match when the quotation was actually issued."/></label>

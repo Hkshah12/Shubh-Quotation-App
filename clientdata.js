@@ -267,6 +267,14 @@
     rec.revisionOf = data.revisionOf || (prev && prev.revisionOf) || '';
     rec.savedAt = Date.now();
     rec.createdAt = (prev && prev.createdAt) || rec.savedAt;
+    /* Who and where, captured at the moment of writing. The created* fields
+       are set once and then carried forward untouched, so a later edit from
+       another device or another person can never rewrite the origin. */
+    const clk = clockContext(), actor = currentActor();
+    rec.createdTZ     = (prev && prev.createdTZ)     || clk.tz;
+    rec.createdOffset = (prev && prev.createdOffset !== undefined) ? prev.createdOffset : clk.offset;
+    rec.createdBy     = (prev && prev.createdBy)     || actor.name;
+    rec.savedTZ = clk.tz; rec.savedOffset = clk.offset; rec.savedBy = actor.name;
     // An edited date must survive a re-save, so an explicit one always wins;
     // otherwise keep what the quote already had rather than stamping today.
     rec.dateISO = data.dateISO || (prev && prev.dateISO) || isoFrom(data.date, rec.createdAt) || isoToday();
@@ -318,6 +326,11 @@
       status: QUOTE_STATUSES.indexOf(d.status) >= 0 ? d.status : 'pending',
       followUp: d.followUp || '', revisionOf: d.revisionOf || '',
       savedAt: d.savedAt || 0, createdAt: d.createdAt || 0,
+      // The saved-quotes list shows the origin stamp, so it needs the zone and
+      // the author, not just the instant.
+      createdTZ: d.createdTZ || '', createdOffset: d.createdOffset,
+      createdBy: d.createdBy || '',
+      savedTZ: d.savedTZ || '', savedOffset: d.savedOffset, savedBy: d.savedBy || '',
       // The list needs to tell a draft from a numbered quotation, so this has
       // to survive the summary rather than being dropped with the rest.
       isDraft: !!d.isDraft,
@@ -546,6 +559,20 @@
     return { name: 'this device (not signed in)', uid: '' };
   }
 
+  /* The wall-clock context of the device that did the writing.
+
+     An epoch stamp alone is not enough to answer "when was this made?",
+     because every device renders it in ITS own zone: a quote written at
+     4:30pm in Ahmedabad reads 11:00am to anyone opening it from London, and
+     the two people then disagree about a record neither can check. So the
+     writing device records its own zone alongside the instant, and the
+     quote is always shown back in the zone it was actually written in. */
+  function clockContext() {
+    let tz = '';
+    try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) {}
+    return { tz: tz, offset: -new Date().getTimezoneOffset() };   // minutes east of UTC
+  }
+
   // ---------- what actually changed ----------
   // "Customer edited" tells you nothing a week later. The point of a history
   // is the field and the two values, so every edit entry carries a diff and
@@ -591,8 +618,13 @@
       id: 'AUD-' + now.toString(36).toUpperCase() + '-' + Math.random().toString(36).slice(2, 7),
       ts: now,
       at_iso: isoToday(),
+      // Stamped on the writing device, in its own wall clock, and now labelled
+      // with the zone - an unlabelled "8:19 pm" is not evidence of anything
+      // once two people work from two places.
       at_display: new Date(now).toLocaleString('en-IN',
-        { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }),
+        { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
+          timeZoneName: 'short' }),
+      at_tz: clockContext().tz, at_offset: clockContext().offset,
       actor: who.name,
       actor_uid: who.uid,
       action,
