@@ -28,7 +28,7 @@
     // but not yet acknowledged by the server; lastSyncAt is the last time the
     // server actually answered, which is the only honest proof the link is up.
     stats: { inflight: 0, lastSyncAt: 0, lastError: '',
-             applyErrors: 0, listening: {}, docs: {}, staffDoc: 'unchecked',
+             applyErrors: 0, listening: {}, docs: {}, staffDoc: 'unchecked', lastWake: 0, lastWakeReason: '',
              transport: 'connecting' },
     configured() { return !!(CFG && CFG.apiKey); },
     onData(fn) { if (typeof fn === 'function') this._dataCbs.push(fn); },
@@ -205,6 +205,9 @@
       transport: st.transport,
       online: navigator.onLine,
       lastServerReply: st.lastSyncAt ? new Date(st.lastSyncAt).toLocaleString('en-IN') : 'never',
+      lastResync: st.lastWake
+        ? new Date(st.lastWake).toLocaleString('en-IN') + ' (' + (st.lastWakeReason || '') + ')'
+        : 'not since this page loaded',
       listening: COLLECTIONS.map(c => c + (st.listening[c] ? '=' + (st.docs[c] != null ? st.docs[c] : '?') : '=no')).join('  '),
       waitingToUpload: Cloud.pending(),
       writesRejected: st.applyErrors,
@@ -359,7 +362,38 @@
     });
   }
 
-  window.addEventListener('online', () => { fireAuth(); fireStatus(); });
+  /* Coming back to the app.
+
+     On a phone this is the difference between live sync and no sync at all.
+     Lock the screen or switch apps and the browser freezes the tab: the
+     Firestore stream dies with it. Returning fires no 'online' event, because
+     the network never went away, so nothing noticed the listener was dead and
+     the device sat there showing stale figures.
+
+     So on every return to the foreground: catch up immediately with a direct
+     read, and if the listeners are gone, start them again. */
+  let lastWake = 0;
+  function resync(why) {
+    if (!Cloud.user || !db) return;
+    const now = Date.now();
+    if (now - lastWake < 1500) return;      // debounce paired visibility/focus events
+    lastWake = now;
+    Cloud.stats.lastWake = now;
+    Cloud.stats.lastWakeReason = why;
+    const dead = COLLECTIONS.some(c => !unsub[c]);
+    if (dead) startSync();
+    else { pollOnce(); armWatchdog(); }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') resync('foreground');
+    fireStatus();
+  });
+  // iOS restoring a page from the back-forward cache fires neither of the above.
+  window.addEventListener('pageshow', (e) => { if (e.persisted) resync('restored'); });
+  window.addEventListener('focus', () => resync('focus'));
+
+  window.addEventListener('online', () => { fireAuth(); resync('back online'); fireStatus(); });
   window.addEventListener('offline', () => { fireAuth(); fireStatus(); });
 
   boot();

@@ -2,18 +2,23 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <!-- interactive-widget=resizes-content makes the Android keyboard shrink the
+       layout viewport, so a field at the bottom of a sheet stays visible. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
   <title>Shubh Enterprise — Quotation Generator</title>
   <link rel="manifest" href="manifest.webmanifest" />
-  <meta name="theme-color" content="#C00000" />
+  <!-- Matches the cream letterhead at the top of the page, not the brand red,
+       so the status bar reads as part of the app rather than a band above it. -->
+  <meta name="theme-color" content="#FFFCF0" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Shubh Quote" />
   <link rel="apple-touch-icon" href="apple-touch-icon.png" />
   <link rel="icon" href="icon-192.png" />
   <!-- Fonts are vendored in fonts/ so the app needs no CDN and works fully offline. -->
   <link rel="stylesheet" href="fonts/fonts.css">
-  <link rel="stylesheet" href="styles.css?v=v52" />
+  <link rel="stylesheet" href="styles.css?v=v53" />
 </head>
 <body>
 <div class="app">
@@ -28,12 +33,16 @@
     <div class="spacer"></div>
     <span class="app-ver" id="appVer" title="App version — tells you if you're on the latest"></span>
     <button id="btnSync" class="sync-btn" style="display:none" title="Cloud sync across devices">☁ Sync</button>
-    <button id="btnSaved" title="Load a saved quotation">Saved Quotes</button>
-    <button id="btnInventory" title="Stock / inventory list">Inventory</button>
-    <button id="btnPayments" title="Money owed on recorded sales">Payments</button>
-    <button id="btnDashboard" title="Revenue, profit and what is owed">Dashboard</button>
-    <button id="btnHistory" title="Who recorded or changed what, and when">History</button>
-    <button id="btnSettings" title="Company details, GST, terms">Settings</button>
+    <!-- Grouped so a phone can scroll the sections sideways in one row instead
+         of wrapping them onto four, which cost a quarter of the screen. -->
+    <nav class="topnav" id="topNav" aria-label="Sections">
+      <button id="btnSaved" title="Load a saved quotation">Saved Quotes</button>
+      <button id="btnInventory" title="Stock / inventory list">Inventory</button>
+      <button id="btnPayments" title="Money owed on recorded sales">Payments</button>
+      <button id="btnDashboard" title="Revenue, profit and what is owed">Dashboard</button>
+      <button id="btnHistory" title="Who recorded or changed what, and when">History</button>
+      <button id="btnSettings" title="Company details, GST, terms">Settings</button>
+    </nav>
     <button id="btnNew" class="primary" title="Start a fresh quotation">+ New Quote</button>
   </header>
 
@@ -308,10 +317,10 @@
 <!-- PRINTABLE DOCUMENT -->
 <div id="printDoc"></div>
 
-<script src="firebase-config.js?v=v52"></script>
-<script src="clientdata.js?v=v52"></script>
-<script src="quotedoc.js?v=v52"></script>
-<script src="cloud.js?v=v52"></script>
-<script src="app.js?v=v52"></script>
+<script src="firebase-config.js?v=v53"></script>
+<script src="clientdata.js?v=v53"></script>
+<script src="quotedoc.js?v=v53"></script>
+<script src="cloud.js?v=v53"></script>
+<script src="app.js?v=v53"></script>
 </body>
 </html>

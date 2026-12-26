@@ -1,7 +1,7 @@
 /* Shubh Enterprise — Quotation Generator (frontend) */
 'use strict';
 
-const APP_VERSION = 'v52'; // bump on every deploy so you can confirm you're on the latest
+const APP_VERSION = 'v53'; // bump on every deploy so you can confirm you're on the latest
 // cloud.js reads this for the diagnostics readout, so it has to be reachable
 // from there and not just a file-scoped const.
 window.APP_VERSION = APP_VERSION;
@@ -905,25 +905,33 @@ function renderPurchase() {
     const shownCost = was ? was.unit_cost : (held ? held.l.unit_cost : null);
     const shownSell = was ? Number(was.unit_price_net)
       : (held ? Number(held.l.unit_price_net) : (quotedNet || null));
+    // One row of markup for both layouts. On a phone the CSS turns each row
+    // into a card and promotes these data-labels to field labels, so the
+    // inputs keep their data-* hooks and the save path never forks.
     return `<tr class="${done ? 'pl-done' : ''}">
-      <td><input type="checkbox" data-pick="${i}" ${done ? 'disabled' : ''} ${was ? 'checked' : ''}/></td>
-      <td>
-        <div class="pl-name">${esc(it.name || '')}</div>
+      <td class="pl-c-pick"><input type="checkbox" id="plPick${i}" data-pick="${i}" ${done ? 'disabled' : ''} ${was ? 'checked' : ''}/></td>
+      <td class="pl-c-item">
+        <label class="pl-name" for="plPick${i}">${esc(it.name || '')}</label>
         <div class="pl-sku">List ${fmt(Number(it.price) || 0)}${(Number(it.disc) || 0) ? ` · ${it.disc}% off` : ''} · quoted ${fmt(quotedNet)}/unit</div>
       </td>
-      <td class="pl-qty">
+      <td class="pl-qty pl-c-qty" data-label="Quantity">
         ${done
           ? `<span class="pl-tag">All recorded</span>${held
               ? `<div class="pl-elsewhere">on <b>${esc(held.p.purchaseNo || '')}</b>
                    <button type="button" class="pl-jump" data-gopurchase="${esc(held.p.id)}"
                      title="Correct this item on the sale that recorded it">Edit there</button></div>`
               : ''}`
-          : `<input type="number" min="1" max="${remaining}" value="${was ? was.qty : remaining}" data-qty="${i}"/>
+          : `<input type="number" min="1" max="${remaining}" inputmode="numeric" enterkeyhint="next"
+               value="${was ? was.qty : remaining}" data-qty="${i}"/>
              <span class="pl-of">of ${quoted}${bought ? ` (${bought} done)` : ''}</span>`}
       </td>
-      <td><input type="number" min="0" step="0.01" placeholder="what we paid" data-cost="${i}"
+      <td class="pl-c-cost" data-label="Cost / unit">
+        <input type="number" min="0" step="0.01" inputmode="decimal" enterkeyhint="next"
+            placeholder="0.00" data-cost="${i}"
             value="${shownCost !== null && shownCost !== undefined ? shownCost : ''}" ${done ? 'disabled' : ''}/></td>
-      <td><input type="number" min="0" step="0.01" data-sell="${i}" ${done ? 'disabled' : ''}
+      <td class="pl-c-sell" data-label="Selling / unit">
+        <input type="number" min="0" step="0.01" inputmode="decimal" enterkeyhint="done"
+            data-sell="${i}" ${done ? 'disabled' : ''}
             value="${shownSell !== null && shownSell !== undefined ? Number(shownSell).toFixed(2) : ''}"/></td>
     </tr>`;
   }).join('');
